@@ -5,52 +5,69 @@
 // process. calendar_gate.py declares one step; this helper builds the Touch ID prompt from that
 // step and, after the touch, sends the CalDAV requests itself. Reading is open during a session.
 // The only write is the one the prompt named: one new event, built here from the declared fields
-// (add), or the deletion of one event this tool wrote, after its UID and title are checked
-// (delete). Any other request ends the session.
+// (add), or the deletion of one event this tool wrote, after its UID, title, start and calendar
+// are checked (delete). Any other request ends the session. Every prompt names the Apple ID, so a
+// swapped key shows up in the prompt.
 //
 // Files: ~/Library/Application Support/calendar-gate/enclave.key  opaque, usable only on this Mac
-//        ~/Library/Application Support/calendar-gate/sealed.json  AES-GCM box (ECIES with the enclave key)
+//        ~/Library/Application Support/calendar-gate/sealed.json  Apple ID in clear, password in an
+//                                                                AES-GCM box (ECIES with the enclave key)
 //
-//   calendar-gate check            Touch ID, Secure Enclave, sealed key present? (no prompt)
-//   calendar-gate seal < payload   seals {"apple_id": ..., "password": ...} from stdin (no prompt)
+//   calendar-gate check            Touch ID, Secure Enclave, sealed key and its Apple ID (no prompt)
+//   calendar-gate seal             asks for Apple ID and password on the terminal and seals them
 //   calendar-gate session STEP     Touch ID prompt for STEP, then one JSON request per stdin line
 //                                  and one JSON answer per stdout line
 //
 // STEP is JSON: {"do":"calendars"}, {"do":"list","from":"2026-10-01","to":"2026-10-14"},
 //   {"do":"add","calendar":"Private","title":"...","start":"20261005T090000Z","end":"20261005T093000Z",
 //   "all_day":false,"location":"...","url":"...","notes":"..."} (all day: "start":"20261005",
-//   "end":"20261006", end exclusive) or {"do":"delete","uid":"calendar-gate-<32 hex>","title":"..."}.
+//   "end":"20261006", end exclusive) or
+//   {"do":"delete","uid":"calendar-gate-<32 hex>","title":"...","calendar":"Private",
+//   "start":"20261005T090000Z","all_day":false}.
 // Requests: {"method":"PROPFIND|REPORT|GET","url":...,"headers":{"Depth":...,"Content-Type":...},
 //   "body":...}, {"op":"create","calendar":<collection url>} (add, once) or
 //   {"op":"delete","url":<event url>} (delete, once).
 // Answers: {"status":...,"body":<base64>,"location":...,"etag":...}, for create also "uid" and
 //   "url"; or {"error":...}. The first line of a session is {"ready":true}.
-// Exit codes: 1 not confirmed, 2 usage, 3 no answer within 120 seconds, 4 no sealed key,
-//   5 request refused, 6 step refused before the prompt.
+// Exit codes: 1 not confirmed, 2 usage or internal error, 3 no answer within 120 seconds,
+//   4 no sealed key, 5 request refused, 6 step refused before the prompt.
 //
 // macOS shows the prompt as "<program> is trying to <reason>." in the system language. The
-// reasons exist in English, German and Dutch; other languages get English.
-// Limit: a program that runs as the same user can still load the enclave key itself and show a
-// prompt of its own. Touch ID protects only if you touch when you expect a prompt and it says
-// what you expect.
+// reasons exist in English, German and Dutch; other languages get English. Times in the prompt
+// are in the Mac's own time zone from /etc/localtime; the TZ variable does not count.
+// Limit: a program that runs as the same user can change this file or the built helper, load the
+// enclave key with its own code and show a prompt of its own. The gate protects against an agent
+// that uses the tool as offered, not against one that rewrites it.
 //
-// calendar_gate.py compiles this on demand into ~/Library/Caches/calendar-gate/.
-// Built with -D CALENDAR_GATE_SELFTEST it skips Touch ID, takes the key from the environment
-// variable CALENDAR_GATE_SELFTEST_PAYLOAD, takes the prompt language from
-// CALENDAR_GATE_SELFTEST_LANG and also talks to http://127.0.0.1 and http://localhost; only
-// test_calendar_gate.py builds it that way.
+// calendar_gate.py compiles this on demand into ~/Library/Caches/calendar-gate/ and signs it with
+// the hardened runtime. Built with -D CALENDAR_GATE_SELFTEST it skips Touch ID, takes the key from
+// CALENDAR_GATE_SELFTEST_PAYLOAD, the prompt language from CALENDAR_GATE_SELFTEST_LANG and the
+// time zone from CALENDAR_GATE_SELFTEST_ZONE, keeps its files in a temporary folder and also talks
+// to http://127.0.0.1 and http://localhost; only test_calendar_gate.py builds it that way.
 
 import CryptoKit
+import Darwin
 import Foundation
 import LocalAuthentication
 
-let dir = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Application Support/calendar-gate", isDirectory: true)
+/// The user's home from the account database, so that environment variables cannot move it.
+func realHome() -> URL {
+    if let entry = getpwuid(getuid()), let home = entry.pointee.pw_dir {
+        return URL(fileURLWithPath: String(cString: home), isDirectory: true)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+}
+
+#if CALENDAR_GATE_SELFTEST
+let dir = FileManager.default.temporaryDirectory.appendingPathComponent("calendar-gate-selftest", isDirectory: true)
+#else
+let dir = realHome().appendingPathComponent("Library/Application Support/calendar-gate", isDirectory: true)
+#endif
 let keyFile = dir.appendingPathComponent("enclave.key")
 let sealedFile = dir.appendingPathComponent("sealed.json")
 let info = Data("calendar-gate v1".utf8)
 let uidPrefix = "calendar-gate-"
-let usage = "usage: calendar-gate check | seal < payload | session STEP-JSON"
+let usage = "usage: calendar-gate check | seal | session STEP-JSON"
 
 final class Box<T>: @unchecked Sendable {
     var value: T
@@ -74,22 +91,26 @@ func writePrivate(_ data: Data, to url: URL) throws {
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
 }
 
-// MARK: - Unlocking
+// MARK: - The sealed key
 
-/// Opens the sealed key after the user's touch and exits unless the user confirms.
-func unlock(reason: String) -> Data {
-    #if CALENDAR_GATE_SELFTEST
-    guard let payload = ProcessInfo.processInfo.environment["CALENDAR_GATE_SELFTEST_PAYLOAD"] else {
-        fail("no sealed key on this Mac", 4)
-    }
-    return Data(payload.utf8)
-    #else
+struct Sealed {
+    let account: String
+    let blob: Data
+    let ephemeral: Data
+    let box: Data
+}
+
+func loadSealed() -> Sealed? {
     guard let blob = try? Data(contentsOf: keyFile), let raw = try? Data(contentsOf: sealedFile),
           let json = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          let account = json["account"] as? String, !account.isEmpty,
           let eph = (json["ephemeral"] as? String).flatMap({ Data(base64Encoded: $0) }),
-          let boxData = (json["box"] as? String).flatMap({ Data(base64Encoded: $0) }) else {
-        fail("no sealed key on this Mac", 4)
-    }
+          let box = (json["box"] as? String).flatMap({ Data(base64Encoded: $0) }) else { return nil }
+    return Sealed(account: account, blob: blob, ephemeral: eph, box: box)
+}
+
+/// Opens the sealed key after the user's touch and exits unless the user confirms.
+func unlock(_ sealed: Sealed, reason: String) -> Data {
     let context = LAContext()
     context.localizedReason = reason
     let answered = DispatchSemaphore(value: 0)
@@ -97,10 +118,10 @@ func unlock(reason: String) -> Data {
     DispatchQueue.global().async {
         result.value = Result {
             let enclave = try SecureEnclave.P256.KeyAgreement.PrivateKey(
-                dataRepresentation: blob, authenticationContext: context)
-            let ephemeral = try P256.KeyAgreement.PublicKey(x963Representation: eph)
+                dataRepresentation: sealed.blob, authenticationContext: context)
+            let ephemeral = try P256.KeyAgreement.PublicKey(x963Representation: sealed.ephemeral)
             let secret = try enclave.sharedSecretFromKeyAgreement(with: ephemeral)  // Touch ID happens here
-            return try AES.GCM.open(AES.GCM.SealedBox(combined: boxData),
+            return try AES.GCM.open(AES.GCM.SealedBox(combined: sealed.box),
                                     using: boxKey(secret, ephemeral, enclave.publicKey))
         }
         answered.signal()
@@ -115,7 +136,17 @@ func unlock(reason: String) -> Data {
     case .failure(let error):
         fail("not confirmed: \(error.localizedDescription)", 1)
     }
-    #endif
+}
+
+/// Reads one line from the terminal itself, never from a pipe.
+func ask(_ prompt: String, hidden: Bool) -> String {
+    var buffer = [CChar](repeating: 0, count: 1024)
+    guard readpassphrase(prompt, &buffer, buffer.count, hidden ? RPP_REQUIRE_TTY : RPP_REQUIRE_TTY | RPP_ECHO_ON) != nil else {
+        fail("seal needs a terminal: run it yourself in Terminal", 2)
+    }
+    let text = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
+    buffer.withUnsafeMutableBufferPointer { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) }
+    return text
 }
 
 // MARK: - The declared step and its prompt
@@ -124,25 +155,36 @@ struct Words {
     let days: [String]    // Calendar weekday 1 is Sunday
     let months: [String]
     let dayFormat: String // %1$@ weekday, %2$ld day, %3$@ month
-    let calendars, look, add, delete, through, until, allDay: String
+    let calendars, look, add, delete, through, until, allDay, extras: String
+    let notes, location, link: String
 }
 
+// The Apple ID comes first in every reason: %1$@.
 let wordsByLanguage: [String: Words] = [
     "en": Words(days: ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
                 months: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
-                dayFormat: "%1$@ %2$ld %3$@", calendars: "look at your calendars", look: "look at your calendar: %@",
-                add: "add an event to %@: %@, %@", delete: "delete an event from your calendar: %@",
-                through: "to", until: "to", allDay: "all day"),
+                dayFormat: "%1$@ %2$ld %3$@", calendars: "use %1$@ to look at your calendars",
+                look: "use %1$@ to look at your calendar: %2$@",
+                add: "use %1$@ to add an event to %2$@: %3$@, %4$@%5$@",
+                delete: "use %1$@ to delete an event from %2$@: %3$@, %4$@",
+                through: "to", until: "to", allDay: "all day", extras: " (+ %@)",
+                notes: "notes", location: "location", link: "link"),
     "de": Words(days: ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"],
                 months: ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"],
-                dayFormat: "%1$@ %2$ld. %3$@", calendars: "die Kalender anzusehen", look: "den Kalender anzusehen: %@",
-                add: "einen Termin in %@ einzutragen: %@, %@", delete: "einen Termin aus dem Kalender zu löschen: %@",
-                through: "bis", until: "bis", allDay: "ganztägig"),
+                dayFormat: "%1$@ %2$ld. %3$@", calendars: "mit %1$@ die Kalender anzusehen",
+                look: "mit %1$@ den Kalender anzusehen: %2$@",
+                add: "mit %1$@ einen Termin in %2$@ einzutragen: %3$@, %4$@%5$@",
+                delete: "mit %1$@ einen Termin aus %2$@ zu löschen: %3$@, %4$@",
+                through: "bis", until: "bis", allDay: "ganztägig", extras: " (+ %@)",
+                notes: "Notiz", location: "Ort", link: "Link"),
     "nl": Words(days: ["zo", "ma", "di", "wo", "do", "vr", "za"],
                 months: ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"],
-                dayFormat: "%1$@ %2$ld %3$@", calendars: "je agenda's te bekijken", look: "je agenda te bekijken: %@",
-                add: "een afspraak in %@ te zetten: %@, %@", delete: "een afspraak uit je agenda te verwijderen: %@",
-                through: "t/m", until: "tot", allDay: "hele dag"),
+                dayFormat: "%1$@ %2$ld %3$@", calendars: "met %1$@ je agenda's te bekijken",
+                look: "met %1$@ je agenda te bekijken: %2$@",
+                add: "met %1$@ een afspraak in %2$@ te zetten: %3$@, %4$@%5$@",
+                delete: "met %1$@ een afspraak uit %2$@ te verwijderen: %3$@, %4$@",
+                through: "t/m", until: "tot", allDay: "hele dag", extras: " (+ %@)",
+                notes: "notitie", location: "locatie", link: "link"),
 ]
 
 let language: String = {
@@ -153,6 +195,18 @@ let language: String = {
     return ["de", "nl"].first(where: { first.hasPrefix($0) }) ?? "en"
 }()
 let words = wordsByLanguage[language] ?? wordsByLanguage["en"]!
+
+/// The Mac's own time zone from the /etc/localtime link (one level), never from TZ or TZFILE.
+func systemZone() -> TimeZone? {
+    #if CALENDAR_GATE_SELFTEST
+    if let forced = ProcessInfo.processInfo.environment["CALENDAR_GATE_SELFTEST_ZONE"] {
+        return TimeZone(identifier: forced)
+    }
+    #endif
+    guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: "/etc/localtime"),
+          let range = target.range(of: "zoneinfo[^/]*/", options: .regularExpression) else { return nil }
+    return TimeZone(identifier: String(target[range.upperBound...]))
+}
 
 func posix(_ format: String) -> DateFormatter {
     let formatter = DateFormatter()
@@ -172,8 +226,9 @@ func gregorian(_ zone: TimeZone) -> Calendar {
     return calendar
 }
 
-let local = gregorian(TimeZone.current)                 // what the user's devices show
-let dateOnly = gregorian(TimeZone(identifier: "UTC")!)  // all-day values carry no zone
+let zone = systemZone()
+let local = gregorian(zone ?? TimeZone(identifier: "UTC")!)  // parseStep refuses to go on without a zone
+let dateOnly = gregorian(TimeZone(identifier: "UTC")!)       // all-day values carry no zone
 
 func day(_ date: Date, _ calendar: Calendar) -> String {
     let c = calendar.dateComponents([.year, .month, .day, .weekday], from: date)
@@ -192,26 +247,47 @@ func stamp(_ value: Any?, _ format: DateFormatter) -> Date? {
     return date
 }
 
-/// Direction marks can make a prompt read differently from what gets written.
-let bidi: Set<UInt32> = [0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
-                         0x2066, 0x2067, 0x2068, 0x2069]
+/// Scalars that look like nothing, so a title could seem empty or shorter than it is.
+let blankLooking: Set<UInt32> = [0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800]
 
+/// Text for the prompt and the event: no control, format, separator, private or unassigned
+/// characters (the joiner inside emoji excepted), at most three combining marks per character,
+/// and something visible.
 func field(_ value: Any?, _ name: String, max: Int, required: Bool = false, multiline: Bool = false) -> String {
     if value == nil || value is NSNull {
         if required { fail("refused before the prompt: \(name) is missing", 6) }
         return ""
     }
     guard let raw = value as? String else { fail("refused before the prompt: \(name) must be text", 6) }
-    let text = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    for scalar in text.unicodeScalars {
-        let control = scalar.properties.generalCategory == .control
-            && !(multiline && (scalar == "\n" || scalar == "\t"))
-        if control || bidi.contains(scalar.value) {
-            fail("refused before the prompt: \(name) contains control characters", 6)
+    let text = raw.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    var visible = false
+    for character in text {
+        var marks = 0
+        for scalar in character.unicodeScalars {
+            let category = scalar.properties.generalCategory
+            switch category {
+            case .control where multiline && (scalar == "\n" || scalar == "\t"):
+                break
+            case .control, .lineSeparator, .paragraphSeparator, .privateUse, .unassigned, .surrogate:
+                fail("refused before the prompt: \(name) contains control or invisible characters", 6)
+            case .format where scalar.value != 0x200D:
+                fail("refused before the prompt: \(name) contains control or invisible characters", 6)
+            case .nonspacingMark, .enclosingMark:
+                marks += 1
+            default:
+                break
+            }
+            if blankLooking.contains(scalar.value) {
+                fail("refused before the prompt: \(name) contains characters that look empty", 6)
+            }
+            if !scalar.properties.isWhitespace && scalar.value != 0x200D
+                && category != .nonspacingMark && category != .enclosingMark {
+                visible = true
+            }
         }
+        if marks > 3 { fail("refused before the prompt: \(name) stacks too many marks on one letter", 6) }
     }
-    if required && text.isEmpty { fail("refused before the prompt: \(name) is empty", 6) }
+    if required && !visible { fail("refused before the prompt: \(name) is empty", 6) }
     if text.count > max { fail("refused before the prompt: \(name) is longer than \(max) characters", 6) }
     return text
 }
@@ -220,8 +296,9 @@ func link(_ value: Any?) -> String {
     let text = field(value, "url", max: 2000)
     guard !text.isEmpty else { return text }
     guard !text.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) }),
-          let url = URL(string: text), url.scheme != nil else {
-        fail("refused before the prompt: url is not a web address", 6)
+          let url = URL(string: text), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+          let host = url.host, !host.isEmpty else {
+        fail("refused before the prompt: url must be an http or https address", 6)
     }
     return text
 }
@@ -231,11 +308,7 @@ struct Step {
     var calendar = "", title = "", uid = "", location = "", url = "", notes = ""
     var allDay = false
     var start = Date(), end = Date()
-    var reason = ""
-}
-
-func short(_ text: String) -> String {
-    text.count > 120 ? String(text.prefix(119)) + "…" : text
+    var reason = ""  // without the Apple ID, see prompt()
 }
 
 func when(_ s: Step) -> String {
@@ -250,7 +323,14 @@ func when(_ s: Step) -> String {
     return "\(day(s.start, local)) \(clock(s.start)) \(words.until) \(day(s.end, local)) \(clock(s.end))"
 }
 
+func whenStart(_ s: Step) -> String {
+    s.allDay ? "\(day(s.start, dateOnly)), \(words.allDay)" : "\(day(s.start, local)) \(clock(s.start))"
+}
+
 func parseStep(_ json: String) -> Step {
+    guard zone != nil else {
+        fail("refused before the prompt: cannot tell this Mac's time zone from /etc/localtime", 6)
+    }
     guard let object = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
           let kind = object["do"] as? String else {
         fail("refused before the prompt: the step must be JSON with \"do\"", 6)
@@ -258,17 +338,16 @@ func parseStep(_ json: String) -> Step {
     var s = Step()
     s.kind = kind
     switch kind {
-    case "calendars":
-        s.reason = words.calendars
-    case "list":
-        guard let first = stamp(object["from"], isoDay), let last = stamp(object["to"], isoDay), last >= first else {
-            fail("refused before the prompt: list needs \"from\" and \"to\" as yyyy-MM-dd", 6)
+    case "calendars", "list":
+        if kind == "list" {
+            guard let first = stamp(object["from"], isoDay), let last = stamp(object["to"], isoDay), last >= first else {
+                fail("refused before the prompt: list needs \"from\" and \"to\" as yyyy-MM-dd", 6)
+            }
+            s.reason = day(first, dateOnly) + (last > first ? " \(words.through) \(day(last, dateOnly))" : "")
         }
-        let span = day(first, dateOnly) + (last > first ? " \(words.through) \(day(last, dateOnly))" : "")
-        s.reason = String(format: words.look, span)
     case "add":
         s.calendar = field(object["calendar"], "calendar", max: 100, required: true)
-        s.title = field(object["title"], "title", max: 200, required: true)
+        s.title = field(object["title"], "title", max: 120, required: true)
         s.location = field(object["location"], "location", max: 500)
         s.notes = field(object["notes"], "notes", max: 5000, multiline: true)
         s.url = link(object["url"])
@@ -279,18 +358,39 @@ func parseStep(_ json: String) -> Step {
         }
         s.start = start
         s.end = end
-        s.reason = String(format: words.add, s.calendar, when(s), short(s.title))
     case "delete":
         s.uid = object["uid"] as? String ?? ""
         guard s.uid.range(of: "^\(uidPrefix)[0-9a-f]{32}$", options: .regularExpression) != nil else {
             fail("refused before the prompt: only events this tool wrote (uid \(uidPrefix)<32 hex>) can be deleted", 6)
         }
-        s.title = field(object["title"], "title", max: 200, required: true)
-        s.reason = String(format: words.delete, short(s.title))
+        s.calendar = field(object["calendar"], "calendar", max: 100, required: true)
+        s.title = field(object["title"], "title", max: 120, required: true)
+        s.allDay = object["all_day"] as? Bool ?? false
+        guard let start = stamp(object["start"], s.allDay ? dayStamp : utcStamp) else {
+            fail("refused before the prompt: delete needs the event's start as a UTC stamp (yyyyMMdd for all day)", 6)
+        }
+        s.start = start
     default:
         fail("refused before the prompt: unknown step \(kind)", 6)
     }
     return s
+}
+
+/// The full prompt text for the Apple ID that will be used.
+func prompt(_ s: Step, account: String) -> String {
+    switch s.kind {
+    case "calendars":
+        return String(format: words.calendars, account)
+    case "list":
+        return String(format: words.look, account, s.reason)
+    case "add":
+        let parts = [(s.notes, words.notes), (s.location, words.location), (s.url, words.link)]
+            .filter { !$0.0.isEmpty }.map { $0.1 }
+        let extras = parts.isEmpty ? "" : String(format: words.extras, parts.joined(separator: ", "))
+        return String(format: words.add, account, s.calendar, when(s), s.title, extras)
+    default:
+        return String(format: words.delete, account, s.calendar, whenStart(s), s.title)
+    }
 }
 
 // MARK: - iCalendar
@@ -315,18 +415,18 @@ func unescapeText(_ text: String) -> String {
     return out
 }
 
-/// RFC 5545: at most 75 octets per line, never splitting a character.
+/// RFC 5545: at most 75 octets per line, never splitting a UTF-8 sequence.
 func fold(_ line: String) -> String {
     var parts: [String] = [], current = "", used = 0, limit = 75
-    for ch in line {
-        let size = String(ch).utf8.count
+    for scalar in line.unicodeScalars {
+        let size = String(scalar).utf8.count
         if used + size > limit {
             parts.append(current)
             current = ""
             used = 0
             limit = 74  // continuation lines start with a space
         }
-        current.append(ch)
+        current.unicodeScalars.append(scalar)
         used += size
     }
     parts.append(current)
@@ -354,19 +454,15 @@ func eventData(_ s: Step, uid: String) -> Data {
     return Data((lines.map(fold).joined(separator: "\r\n") + "\r\n").utf8)
 }
 
-/// Top-level properties of the first VEVENT, first occurrence of each.
-func eventProperties(_ text: String) -> [String: String] {
-    var lines: [String] = []
-    let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-    for raw in normalized.split(separator: "\n") {
-        if let first = raw.first, first == " " || first == "\t", !lines.isEmpty {
-            lines[lines.count - 1] += raw.dropFirst()
-        } else {
-            lines.append(String(raw))
-        }
-    }
-    var props: [String: String] = [:], inside = false, nested = 0
-    for line in lines {
+/// Unfolded content lines as (name, value), compared scalar by scalar so that a continuation line
+/// may start with a combining mark.
+func contentLines(_ text: String) -> [(name: String, value: String)] {
+    let unfolded = text.replacingOccurrences(of: "\r\n", with: "\n", options: .literal)
+        .replacingOccurrences(of: "\r", with: "\n", options: .literal)
+        .replacingOccurrences(of: "\n ", with: "", options: .literal)
+        .replacingOccurrences(of: "\n\t", with: "", options: .literal)
+    var out: [(name: String, value: String)] = []
+    for line in unfolded.components(separatedBy: "\n") where !line.isEmpty {
         var quoted = false
         guard let colon = line.firstIndex(where: { ch in
             if ch == "\"" { quoted.toggle() }
@@ -374,7 +470,15 @@ func eventProperties(_ text: String) -> [String: String] {
         }) else { continue }
         let name = (line[..<colon].split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
             .first.map(String.init) ?? "").uppercased()
-        let value = String(line[line.index(after: colon)...])
+        out.append((name, String(line[line.index(after: colon)...])))
+    }
+    return out
+}
+
+/// Top-level properties of the first VEVENT, first occurrence of each.
+func eventProperties(_ lines: [(name: String, value: String)]) -> [String: String] {
+    var props: [String: String] = [:], inside = false, nested = 0
+    for (name, value) in lines {
         if name == "BEGIN" {
             if !inside && value == "VEVENT" { inside = true } else if inside { nested += 1 }
         } else if name == "END" {
@@ -390,7 +494,9 @@ func eventProperties(_ text: String) -> [String: String] {
 
 /// Only iCloud's CalDAV hosts over https: the password goes nowhere else.
 func allowed(_ url: URL) -> Bool {
-    guard url.user == nil, url.password == nil, let host = url.host?.lowercased() else { return false }
+    guard url.user == nil, url.password == nil, let host = url.host?.lowercased(),
+          let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+          parts.percentEncodedHost?.lowercased() == host else { return false }
     #if CALENDAR_GATE_SELFTEST
     if url.scheme == "http" && (host == "127.0.0.1" || host == "localhost") { return true }
     #endif
@@ -448,6 +554,27 @@ func send(_ method: String, _ url: URL, _ headers: [String: String], _ body: Dat
     return out.value
 }
 
+let xmlType = "application/xml; charset=\"utf-8\""
+let nameQuery = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop>"
+    + "<d:displayname/><d:resourcetype/></d:prop></d:propfind>"
+
+/// Calendar collections in a PROPFIND answer: (name, is a calendar). Answers with a DOCTYPE are
+/// refused, and external entities are never loaded.
+func collections(_ data: Data) -> [(name: String, calendar: Bool)]? {
+    if String(decoding: data, as: UTF8.self).range(of: "<!DOCTYPE", options: .caseInsensitive) != nil { return nil }
+    guard let doc = try? XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever]),
+          let responses = try? doc.nodes(forXPath: "//*[local-name()='response']") else { return nil }
+    return responses.map { node in
+        let name = (try? node.nodes(forXPath: ".//*[local-name()='displayname']"))?.first?.stringValue ?? ""
+        let marks = (try? node.nodes(forXPath: ".//*[local-name()='resourcetype']/*[local-name()='calendar']")) ?? []
+        return (name.trimmingCharacters(in: .whitespacesAndNewlines), !marks.isEmpty)
+    }
+}
+
+func same(_ a: String, _ b: String) -> Bool {
+    a.compare(b, options: [.caseInsensitive]) == .orderedSame
+}
+
 // MARK: - Session
 
 func answer(_ object: [String: Any]) {
@@ -473,28 +600,43 @@ func forward(_ result: Result<Reply, Error>, _ extra: [String: Any] = [:]) {
     }
 }
 
-let xmlType = "application/xml; charset=\"utf-8\""
-let nameQuery = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop>"
-    + "<d:displayname/><d:resourcetype/></d:prop></d:propfind>"
-
-/// Name of a collection and whether it is a calendar, from a Depth 0 PROPFIND answer.
-func collection(_ data: Data) -> (name: String, calendar: Bool)? {
-    guard let doc = try? XMLDocument(data: data) else { return nil }
-    let name = (try? doc.nodes(forXPath: "//*[local-name()='displayname']"))?.first?.stringValue ?? ""
-    let marks = (try? doc.nodes(forXPath: "//*[local-name()='resourcetype']/*[local-name()='calendar']")) ?? []
-    return (name.trimmingCharacters(in: .whitespacesAndNewlines), !marks.isEmpty)
+/// True when `collection` is the only calendar called `name` in its calendar home.
+func onlyCalendarNamed(_ name: String, _ collection: URL, _ auth: String) -> Bool {
+    guard case .success(let own) = send("PROPFIND", collection, ["Depth": "0", "Content-Type": xmlType],
+                                        Data(nameQuery.utf8), auth),
+          own.status == 207, let found = collections(own.body)?.first, found.calendar, same(found.name, name) else {
+        return false
+    }
+    let home = collection.deletingLastPathComponent()
+    guard allowed(home),
+          case .success(let all) = send("PROPFIND", home, ["Depth": "1", "Content-Type": xmlType],
+                                        Data(nameQuery.utf8), auth),
+          all.status == 207, let siblings = collections(all.body) else { return false }
+    return siblings.filter { $0.calendar && same($0.name, name) }.count == 1
 }
 
 func session(_ step: Step) -> Never {
-    let key = unlock(reason: step.reason)
+    #if CALENDAR_GATE_SELFTEST
+    guard let payload = ProcessInfo.processInfo.environment["CALENDAR_GATE_SELFTEST_PAYLOAD"],
+          let test = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any],
+          let account = test["apple_id"] as? String else { fail("no sealed key on this Mac", 4) }
+    let reason = prompt(step, account: account)
+    let key = Data(payload.utf8)
+    #else
+    guard let sealed = loadSealed() else { fail("no sealed key on this Mac", 4) }
+    let account = sealed.account
+    let reason = prompt(step, account: account)
+    let key = unlock(sealed, reason: reason)
+    #endif
     guard let creds = (try? JSONSerialization.jsonObject(with: key)) as? [String: Any],
           let user = creds["apple_id"] as? String, let password = creds["password"] as? String else {
         fail("the sealed key has an unknown format", 2)
     }
+    guard user == account else { fail("the sealed key belongs to another Apple ID than its label says", 2) }
     let auth = "Basic " + Data("\(user):\(password)".utf8).base64EncodedString()
-    var ready: [String: Any] = ["ready": true]
+    var ready: [String: Any] = ["ready": true, "account": account]
     #if CALENDAR_GATE_SELFTEST
-    ready["prompt"] = step.reason
+    ready["prompt"] = reason
     #endif
     answer(ready)
 
@@ -528,12 +670,9 @@ func session(_ step: Step) -> Never {
             guard let home = (request["calendar"] as? String).flatMap(URL.init(string:)), allowed(home) else {
                 refuse("not an iCloud CalDAV address")
             }
-            // The prompt named the calendar: write only into a calendar collection of that name.
-            guard case .success(let probe) = send("PROPFIND", home, ["Depth": "0", "Content-Type": xmlType],
-                                                  Data(nameQuery.utf8), auth),
-                  probe.status == 207, let found = collection(probe.body), found.calendar,
-                  found.name.compare(step.calendar, options: .caseInsensitive) == .orderedSame else {
-                refuse("this address is not the calendar \(step.calendar)")
+            // The prompt named the calendar: write only into the one calendar of that name.
+            guard onlyCalendarNamed(step.calendar, home, auth) else {
+                refuse("this address is not the one calendar called \(step.calendar)")
             }
             let uid = uidPrefix + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
             let base = home.absoluteString.hasSuffix("/") ? home.absoluteString : home.absoluteString + "/"
@@ -550,15 +689,24 @@ func session(_ step: Step) -> Never {
                   target.lastPathComponent == step.uid + ".ics" else {
                 refuse("this address is not the event \(step.uid)")
             }
-            // The prompt named the title: delete only if the event still carries it.
+            // The prompt named calendar, start and title: delete only if the event still matches.
+            guard onlyCalendarNamed(step.calendar, target.deletingLastPathComponent(), auth) else {
+                refuse("the event is not in the calendar \(step.calendar)")
+            }
             guard case .success(let current) = send("GET", target, [:], nil, auth), current.status == 200 else {
                 refuse("could not read the event before deleting it")
             }
-            let props = eventProperties(String(decoding: current.body, as: UTF8.self))
+            let lines = contentLines(String(decoding: current.body, as: UTF8.self))
+            if lines.contains(where: { $0.name == "ATTENDEE" || $0.name == "ORGANIZER" }) {
+                refuse("the event has attendees; deleting it could mail them, so change it in Calendar yourself")
+            }
+            let props = eventProperties(lines)
             let title = unescapeText(props["SUMMARY"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard props["UID"]?.trimmingCharacters(in: .whitespaces) == step.uid,
-                  title.compare(step.title, options: .caseInsensitive) == .orderedSame else {
-                refuse("the event is not \"\(step.title)\" with uid \(step.uid)")
+            let start = (props["DTSTART"] ?? "").trimmingCharacters(in: .whitespaces)
+            let expected = step.allDay ? dayStamp.string(from: step.start) : utcStamp.string(from: step.start)
+            guard props["UID"]?.trimmingCharacters(in: .whitespaces) == step.uid, same(title, step.title),
+                  start == expected else {
+                refuse("the event is not \"\(step.title)\" at the start the prompt showed")
             }
             var headers: [String: String] = [:]
             if let etag = current.headers["etag"] { headers["If-Match"] = etag }
@@ -579,17 +727,23 @@ case "check":
     let context = LAContext()
     var error: NSError?
     let canAsk = context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error)
-    let sealed = FileManager.default.fileExists(atPath: keyFile.path)
-        && FileManager.default.fileExists(atPath: sealedFile.path)
-    print("touchid=\(context.biometryType == .touchID) prompt=\(canAsk) enclave=\(SecureEnclave.isAvailable) sealed=\(sealed)")
-    exit(canAsk && SecureEnclave.isAvailable ? 0 : 2)
+    let sealed = loadSealed()
+    print("touchid=\(context.biometryType == .touchID) prompt=\(canAsk) enclave=\(SecureEnclave.isAvailable) "
+          + "sealed=\(sealed != nil) account=\(sealed?.account ?? "none") zone=\(zone?.identifier ?? "unknown")")
+    exit(canAsk && SecureEnclave.isAvailable && sealed != nil && zone != nil ? 0 : 2)
 
 case "seal":
-    let payload = FileHandle.standardInput.readDataToEndOfFile()
-    guard !payload.isEmpty else { fail("nothing to seal on stdin", 2) }
-    guard let access = SecAccessControlCreateWithFlags(
-        nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage, .userPresence], nil) else {
-        fail("could not create the access control", 2)
+    guard args.count == 1 else { fail(usage, 2) }
+    let account = ask("Apple ID: ", hidden: false)
+    let password = ask("App-specific password (hidden): ", hidden: true)
+    guard !account.isEmpty, !password.isEmpty, account.count <= 254,
+          !account.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
+        fail("nothing sealed: Apple ID or password missing", 2)
+    }
+    guard let payload = try? JSONSerialization.data(withJSONObject: ["apple_id": account, "password": password]),
+          let access = SecAccessControlCreateWithFlags(
+              nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage, .userPresence], nil) else {
+        fail("could not prepare the seal", 2)
     }
     do {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
@@ -598,7 +752,7 @@ case "seal":
         let ephemeral = P256.KeyAgreement.PrivateKey()
         let secret = try ephemeral.sharedSecretFromKeyAgreement(with: enclave.publicKey)
         let box = try AES.GCM.seal(payload, using: boxKey(secret, ephemeral.publicKey, enclave.publicKey))
-        let sealed: [String: Any] = ["v": 1,
+        let sealed: [String: Any] = ["v": 2, "account": account,
                                      "ephemeral": ephemeral.publicKey.x963Representation.base64EncodedString(),
                                      "box": box.combined!.base64EncodedString()]
         try writePrivate(enclave.dataRepresentation, to: keyFile)
@@ -606,7 +760,7 @@ case "seal":
     } catch {
         fail("sealing failed: \(error)", 2)
     }
-    print("sealed")
+    print("sealed on this Mac for \(account); every prompt names this Apple ID")
 
 case "session":
     guard args.count == 2 else { fail(usage, 2) }

@@ -3,23 +3,24 @@
 
 The app-specific password lives only sealed by this Mac's Secure Enclave and never leaves the
 helper (gate.swift). Every command except status and seal opens one session in the helper: the
-helper builds the Touch ID prompt from the step this command declares, sends the CalDAV requests
-itself after the touch, and allows only the one write that the prompt named. This script never
-sees the password.
+helper builds the Touch ID prompt from the step this command declares, names the Apple ID in it,
+sends the CalDAV requests itself after the touch, and allows only the one write that the prompt
+named. This script never sees the password.
 
-  calendar_gate.py status                 no prompt: Touch ID, Secure Enclave, sealed key present?
-  calendar_gate.py seal [--from-env PATH] store Apple ID and app-specific password (asks at a hidden prompt)
+  calendar_gate.py status             no prompt: Touch ID, Secure Enclave, sealed key, Apple ID, zone
+  calendar_gate.py seal               asks for Apple ID and app-specific password in the terminal
   calendar_gate.py calendars
   calendar_gate.py list [--from 2026-10-01] [--to 2026-10-31] [--calendar NAME]
   calendar_gate.py add "Title" --calendar NAME --start "2026-10-05 11:00" [--end 11:30 | --minutes 30]
-                       [--location TEXT] [--url URL] [--notes TEXT] [--tz Europe/Berlin]
+                       [--location TEXT] [--url URL] [--notes TEXT] [--tz Europe/Berlin] [--own]
   calendar_gate.py add "Title" --calendar NAME --start 2026-10-05 --all-day [--end 2026-10-07]
-  calendar_gate.py delete calendar-gate-<hex> --title "exact title"
+  calendar_gate.py delete calendar-gate-<hex> --title "title" --calendar NAME --start "2026-10-05 11:00"
 
-add refuses a second event with the same title within 12 hours (--force overrides), warns about
-overlaps and reads the event back from the server before it reports success. delete only touches
-events this tool wrote (UID prefix "calendar-gate-") and only if the event carries the title that
-the prompt showed.
+Times are in the Mac's own time zone (from /etc/localtime; the TZ variable does not count) unless
+--tz says otherwise. add refuses a second event with the same title within 12 hours (--force
+overrides), warns about overlaps and reads the event back from the server before it reports
+success. delete only touches events this tool wrote (UID prefix "calendar-gate-") and only if
+calendar, title and start match what the prompt showed.
 """
 
 from __future__ import annotations
@@ -27,13 +28,15 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
-import getpass
+import fcntl
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
+import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -47,36 +50,42 @@ UID_PREFIX = "calendar-gate-"
 NS = {"d": "DAV:", "c": "urn:ietf:params:xml:ns:caldav", "cs": "http://calendarserver.org/ns/"}
 XML_TYPE = 'application/xml; charset="utf-8"'
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+UTC = dt.timezone.utc
+TZ: ZoneInfo = ZoneInfo("UTC")  # set in main() from _system_zone()
 
 
-def _local_zone() -> ZoneInfo:
-    """The Mac's time zone by name, so that dates after a daylight saving change come out right."""
-    name = os.environ.get("TZ", "").lstrip(":")
-    if not name:
-        target = os.path.realpath("/etc/localtime")
-        name = target.split("zoneinfo/", 1)[1] if "zoneinfo/" in target else "UTC"
+def _system_zone() -> ZoneInfo:
+    """The Mac's own time zone from the /etc/localtime link (one level). The TZ variable does not
+    count, because the helper shows times in this zone too."""
     try:
-        return ZoneInfo(name)
+        target = os.readlink("/etc/localtime")
+    except OSError:
+        sys.exit("cannot tell this Mac's time zone: /etc/localtime is not a link")
+    match = re.search(r"zoneinfo[^/]*/(.+)$", target)
+    try:
+        return ZoneInfo(match.group(1)) if match else _no_zone(target)
     except (ZoneInfoNotFoundError, ValueError):
-        return ZoneInfo("UTC")
+        return _no_zone(target)
 
 
-TZ = _local_zone()
+def _no_zone(target: str):
+    sys.exit(f"cannot tell this Mac's time zone from /etc/localtime -> {target}")
+
+
+def _same(a: str, b: str) -> bool:
+    """Equal text, ignoring case and Unicode composition, as the helper compares."""
+    return unicodedata.normalize("NFC", a).casefold() == unicodedata.normalize("NFC", b).casefold()
+
+
+def _clean(text: str) -> str:
+    """Server text for the terminal: control, format and separator characters are shown as escapes."""
+    return "".join(ch if unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp") or ch == "‍"
+                   else f"\\u{ord(ch):04x}" for ch in text)
 
 
 class Cal:
     def __init__(self, name: str, url: str, shared: bool):
         self.name, self.url, self.shared = name, url, shared
-
-
-def _read_env(path: Path) -> dict[str, str]:
-    vals = {}
-    for raw in path.read_text().splitlines():
-        line = raw.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            vals[k.strip()] = v.strip().strip("'\"")
-    return vals
 
 
 class DAV:
@@ -85,17 +94,24 @@ class DAV:
     not name."""
 
     def __init__(self, step: dict) -> None:
+        helper = _helper()
         print("waiting for Touch ID on this Mac ...", flush=True)
-        self._helper = subprocess.Popen([_helper(), "session", json.dumps(step)], stdin=subprocess.PIPE,
+        self._helper = subprocess.Popen([helper, "session", json.dumps(step)], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if not self._helper.stdout.readline():  # {"ready": true} comes only after the touch
+        ready = self._helper.stdout.readline()  # {"ready": true, ...} comes only after the touch
+        if not ready:
             code = self._helper.wait()
             detail = self._helper.stderr.read().decode(errors="replace").strip()
+            if code < 0:
+                sys.exit(f"the Touch ID helper stopped (signal {-code}); nothing done")
             if code == 4:
                 sys.exit("no sealed key on this Mac yet; run: calendar_gate.py seal")
             if code == 6:
                 sys.exit(detail or "refused before the Touch ID prompt")
-            sys.exit("not confirmed, nothing done" + (f" ({detail})" if detail else ""))
+            reason = {1: "not confirmed, nothing done", 3: "no answer within 120 seconds, nothing done"}
+            sys.exit(reason.get(code, f"the Touch ID helper failed (exit {code}), nothing done")
+                     + (f" ({detail})" if detail else ""))
+        self.account = json.loads(ready).get("account", "")
         self._cals: list[Cal] | None = None
 
     def _call(self, message: dict) -> dict:
@@ -159,6 +175,17 @@ class DAV:
                 self._cals.append(Cal(resp.findtext(".//d:displayname", "", NS).strip(), href, shared))
         return self._cals
 
+    def calendar(self, name: str) -> Cal:
+        """The one calendar with this name; two of the same name are refused, as the helper does."""
+        cals = self.calendars()
+        hits = [c for c in cals if _same(c.name, name.strip())]
+        if not hits:
+            sys.exit(f"no calendar {name!r}; there are: " + ", ".join(_clean(c.name) for c in cals))
+        if len(hits) > 1:
+            kinds = ", ".join(f"{_clean(c.name)} ({'shared' if c.shared else 'own'})" for c in hits)
+            sys.exit(f"{len(hits)} calendars are called {name!r} ({kinds}); rename one so the prompt is clear")
+        return hits[0]
+
     def events(self, cal: Cal, start: dt.datetime, end: dt.datetime) -> list[dict]:
         rng = f'start="{_utc(start)}" end="{_utc(end)}"'
         # Ask the server to expand recurring series into the instances inside the range; fall
@@ -186,7 +213,7 @@ class DAV:
         status, uid, target = answer["status"], answer["uid"], answer["url"]
         if status not in (201, 204):
             body = base64.b64decode(answer.get("body", ""))[:300].decode(errors="replace")
-            sys.exit(f"PUT -> HTTP {status}: {body}")
+            sys.exit(f"PUT -> HTTP {status}: {_clean(body)}")
         status, data, _ = self.request("GET", target)
         found = _vevents(data.decode()) if status == 200 else []
         if not found:
@@ -194,22 +221,20 @@ class DAV:
         found[0]["calendar"] = cal.name
         return uid, found[0]
 
-    def find(self, uid: str) -> tuple[str, dict] | None:
-        for cal in self.calendars():
-            target = cal.url.rstrip("/") + "/" + urllib.parse.quote(uid) + ".ics"
-            status, data, _ = self.request("GET", target)
-            if status == 404:
-                continue
-            if status != 200:
-                sys.exit(f"GET in {cal.name} -> HTTP {status}")
-            found = _vevents(data.decode())
-            ev = found[0] if found else {"summary": uid, "start": None, "end": None}
-            ev["calendar"] = cal.name
-            return target, ev
-        return None
+    def find(self, cal: Cal, uid: str) -> tuple[str, dict] | None:
+        target = cal.url.rstrip("/") + "/" + urllib.parse.quote(uid) + ".ics"
+        status, data, _ = self.request("GET", target)
+        if status == 404:
+            return None
+        if status != 200:
+            sys.exit(f"GET in {cal.name} -> HTTP {status}")
+        found = _vevents(data.decode())
+        ev = found[0] if found else {"summary": uid, "start": None, "end": None}
+        ev["calendar"] = cal.name
+        return target, ev
 
     def remove(self, target: str) -> None:
-        # The helper checks the event's UID and title once more before it deletes.
+        # The helper checks calendar, UID, title and start once more before it deletes.
         status = self._call({"op": "delete", "url": target})["status"]
         if status not in (200, 204):
             sys.exit(f"DELETE -> HTTP {status}")
@@ -218,7 +243,7 @@ class DAV:
 # --- iCalendar text ------------------------------------------------------------------------
 
 def _utc(t: dt.datetime) -> str:
-    return t.astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return t.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
 def _unescape(text: str) -> str:
@@ -255,7 +280,7 @@ def _prop(line: str) -> tuple[str, dict[str, str], str]:
 
 
 def _vevents(text: str) -> list[dict]:
-    events, cur, nested = [], None, 0
+    events, cur, nested, skipped = [], None, 0, 0
     for line in _unfold(text):
         name, params, value = _prop(line)
         if name == "BEGIN":
@@ -267,11 +292,20 @@ def _vevents(text: str) -> list[dict]:
             if cur is not None and nested:
                 nested -= 1
             elif cur is not None and value == "VEVENT":
-                events.append(_event(cur))
+                try:
+                    events.append(_event(cur))
+                except (ValueError, KeyError, IndexError):
+                    skipped += 1
                 cur = None
         elif cur is not None and not nested and name not in cur:
             cur[name] = (params, value)
+    if skipped:
+        print(f"note: skipped {skipped} event(s) whose dates this tool cannot read", file=sys.stderr)
     return events
+
+
+class _UnknownZone(Exception):
+    pass
 
 
 def _when(params: dict[str, str], value: str):
@@ -280,12 +314,21 @@ def _when(params: dict[str, str], value: str):
         return dt.date(int(value[:4]), int(value[4:6]), int(value[6:8]))
     naive = dt.datetime.strptime(value[:15], "%Y%m%dT%H%M%S")
     if value.endswith("Z"):
-        return naive.replace(tzinfo=dt.timezone.utc).astimezone(TZ)
+        return naive.replace(tzinfo=UTC).astimezone(TZ)
+    if "TZID" not in params:
+        return naive.replace(tzinfo=TZ)
     try:
-        zone = ZoneInfo(params["TZID"].strip('"')) if "TZID" in params else TZ
+        return naive.replace(tzinfo=ZoneInfo(params["TZID"].strip('"'))).astimezone(TZ)
     except (ZoneInfoNotFoundError, ValueError):
-        zone = TZ
-    return naive.replace(tzinfo=zone).astimezone(TZ)
+        raise _UnknownZone(naive.replace(tzinfo=TZ))
+
+
+def _when_marked(params: dict[str, str], value: str):
+    """Like _when, but a time zone the Mac does not know gives local time plus a flag."""
+    try:
+        return _when(params, value), False
+    except _UnknownZone as guess:
+        return guess.args[0], True
 
 
 def _duration(value: str) -> dt.timedelta:
@@ -302,9 +345,13 @@ def _event(props: dict) -> dict:
     def text(key: str) -> str:
         return _unescape(props[key][1]) if key in props else ""
 
-    start = _when(*props["DTSTART"]) if "DTSTART" in props else None
+    unknown = False
+    start = None
+    if "DTSTART" in props:
+        start, unknown = _when_marked(*props["DTSTART"])
     if "DTEND" in props:
-        end = _when(*props["DTEND"])
+        end, flag = _when_marked(*props["DTEND"])
+        unknown = unknown or flag
     elif "DURATION" in props and start is not None:
         end = start + _duration(props["DURATION"][1])
     elif start is not None and not isinstance(start, dt.datetime):
@@ -313,7 +360,7 @@ def _event(props: dict) -> dict:
         end = start
     return {"uid": text("UID"), "summary": text("SUMMARY"), "start": start, "end": end,
             "location": text("LOCATION"), "url": props["URL"][1] if "URL" in props else "",
-            "notes": text("DESCRIPTION"), "series": "RRULE" in props}
+            "notes": text("DESCRIPTION"), "series": "RRULE" in props, "zone_unknown": unknown}
 
 
 # --- output and input ----------------------------------------------------------------------
@@ -335,8 +382,9 @@ def _line(ev: dict) -> str:
         last = e - dt.timedelta(days=1) if e and e > s else s
         when = f"{WEEKDAYS[s.weekday()]} {s:%Y-%m-%d}" + (f" to {last:%Y-%m-%d}" if last != s else "") + " all day"
     extra = " (series)" if ev.get("series") else ""
+    extra += " (unknown time zone, shown as local time)" if ev.get("zone_unknown") else ""
     uid = f"  uid={ev['uid']}" if ev.get("uid", "").startswith(UID_PREFIX) else ""
-    return f"{when}  [{ev.get('calendar', '?')}]  {ev['summary']}{extra}{uid}"
+    return f"{when}  [{_clean(ev.get('calendar', '?'))}]  {_clean(ev['summary'])}{extra}{uid}"
 
 
 def _moment(text: str, zone: ZoneInfo):
@@ -359,19 +407,48 @@ def _day(text: str) -> dt.date:
     return d.date() if isinstance(d, dt.datetime) else d
 
 
+def _zone(name: str | None) -> ZoneInfo:
+    if not name:
+        return TZ
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        sys.exit(f"unknown time zone {name!r}; use a name like Europe/Berlin")
+
+
 # --- Touch ID helper ------------------------------------------------------------------------
 
-def _helper() -> str:
-    """The Touch ID helper, compiled from gate.swift on first use and whenever the source changes."""
-    digest = hashlib.sha256(HELPER_SRC.read_bytes()).hexdigest()
-    stamp = HELPER_BIN.with_name(HELPER_BIN.name + ".sha256")
-    if not HELPER_BIN.exists() or not stamp.exists() or stamp.read_text().strip() != digest:
-        HELPER_BIN.parent.mkdir(parents=True, exist_ok=True)
-        build = subprocess.run(["xcrun", "swiftc", "-O", "-o", str(HELPER_BIN), str(HELPER_SRC)],
+def _build(target: Path) -> None:
+    """Compiles gate.swift next to target, signs it with the hardened runtime (no code injection
+    into the running helper) and then moves it into place in one step."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.build-{os.getpid()}")
+    try:
+        build = subprocess.run(["xcrun", "swiftc", "-O", "-o", str(tmp), str(HELPER_SRC)],
                                capture_output=True, text=True)
         if build.returncode != 0:
             sys.exit("could not build the Touch ID helper: " + build.stderr.strip()[-400:])
-        stamp.write_text(digest + "\n")
+        sign = subprocess.run(["codesign", "--force", "--sign", "-", "--options", "runtime", str(tmp)],
+                              capture_output=True, text=True)
+        if sign.returncode != 0:
+            sys.exit("could not sign the Touch ID helper: " + sign.stderr.strip()[-400:])
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _helper() -> str:
+    """The Touch ID helper, compiled from gate.swift on first use and whenever the source changes.
+    A lock keeps two runs from building at the same time."""
+    digest = hashlib.sha256(HELPER_SRC.read_bytes()).hexdigest()
+    stamp = HELPER_BIN.with_name(HELPER_BIN.name + ".sha256")
+    HELPER_BIN.parent.mkdir(parents=True, exist_ok=True)
+    with open(HELPER_BIN.with_name(".build.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not HELPER_BIN.exists() or not stamp.exists() or stamp.read_text().strip() != digest:
+            _build(HELPER_BIN)
+            stamp.write_text(digest + "\n")
     return str(HELPER_BIN)
 
 
@@ -380,28 +457,22 @@ def _helper() -> str:
 def cmd_status(a) -> None:
     check = subprocess.run([_helper(), "check"], capture_output=True, text=True)
     print((check.stdout or check.stderr).strip())
+    sys.exit(check.returncode)
 
 
 def cmd_seal(a) -> None:
-    if a.from_env:
-        vals = _read_env(Path(a.from_env))
-        user, pw = vals.get("APPLE_ID", ""), vals.get("APPLE_APP_PASSWORD", "")
-    else:
-        user = input("Apple ID: ").strip()
-        pw = getpass.getpass("App-specific password (hidden): ").strip()
-    if not (user and pw):
-        sys.exit("nothing to seal: APPLE_ID / APPLE_APP_PASSWORD missing")
-    sealed = subprocess.run([_helper(), "seal"], input=json.dumps({"apple_id": user, "password": pw}).encode(),
-                            capture_output=True)
-    if sealed.returncode != 0:
-        sys.exit("sealing failed: " + sealed.stderr.decode(errors="replace").strip())
-    print(f"sealed on this Mac for {user}; every use needs Touch ID")
+    # A fresh build for sealing, so a helper swapped in the cache cannot read the password. The
+    # helper asks for Apple ID and password on the terminal itself; this script never sees them.
+    with tempfile.TemporaryDirectory() as tmp:
+        helper = Path(tmp) / "calendar-gate"
+        _build(helper)
+        sys.exit(subprocess.run([str(helper), "seal"]).returncode)
 
 
 def cmd_calendars(a) -> None:
     dav = DAV({"do": "calendars"})
     for c in dav.calendars():
-        print(f"{c.name}: " + ("shared with this Apple ID" if c.shared else "this Apple ID's own calendar"))
+        print(f"{_clean(c.name)}: " + ("shared with this Apple ID" if c.shared else "this Apple ID's own calendar"))
 
 
 def cmd_list(a) -> None:
@@ -412,18 +483,16 @@ def cmd_list(a) -> None:
     start = dt.datetime.combine(first, dt.time.min, TZ)
     end = dt.datetime.combine(last + dt.timedelta(days=1), dt.time.min, TZ)
     dav = DAV({"do": "list", "from": first.isoformat(), "to": last.isoformat()})
-    cals = [c for c in dav.calendars() if not a.calendar or c.name.casefold() == a.calendar.casefold()]
-    if not cals:
-        sys.exit(f"no calendar {a.calendar!r}")
+    cals = [dav.calendar(a.calendar)] if a.calendar else dav.calendars()
     events = [ev for c in cals for ev in dav.events(c, start, end)]
     events.sort(key=lambda ev: _span(ev)[0])
     for ev in events:
         print(_line(ev))
-    print(f"{len(events)} event(s) {first:%Y-%m-%d} to {last:%Y-%m-%d} in " + ", ".join(c.name for c in cals))
+    print(f"{len(events)} event(s) {first:%Y-%m-%d} to {last:%Y-%m-%d} in " + ", ".join(_clean(c.name) for c in cals))
 
 
 def cmd_add(a) -> None:
-    zone = ZoneInfo(a.tz) if a.tz else TZ
+    zone = _zone(a.tz)
     start = _moment(a.start, zone)
     if a.all_day or not isinstance(start, dt.datetime):
         first = start.date() if isinstance(start, dt.datetime) else start
@@ -435,31 +504,43 @@ def cmd_add(a) -> None:
     else:
         if a.end and re.fullmatch(r"\d{1,2}:\d{2}", a.end.strip()):
             hour, minute = map(int, a.end.strip().split(":"))
+            if hour > 23 or minute > 59:
+                sys.exit(f"--end {a.end!r} is not a time of day; use 00:00 to 23:59")
             end = start.replace(hour=hour, minute=minute)
+            if end <= start:
+                sys.exit(f"--end {a.end} lies before --start; for an end after midnight give the date, "
+                         f"e.g. --end '{(start + dt.timedelta(days=1)):%Y-%m-%d} {a.end}'")
         elif a.end:
             end = _moment(a.end, zone)
             if not isinstance(end, dt.datetime):
                 sys.exit("--end needs a time, e.g. 11:30")
         else:
-            end = start + dt.timedelta(minutes=a.minutes or 60)
+            minutes = 60 if a.minutes is None else a.minutes
+            if minutes <= 0:
+                sys.exit("--minutes must be more than 0")
+            # Real minutes, also across a daylight saving change.
+            end = (start.astimezone(UTC) + dt.timedelta(minutes=minutes)).astimezone(zone)
         if end <= start:
             sys.exit("--end must lie after --start")
         all_day, window = False, (start, end)
-    title = a.title.strip()
+    title = unicodedata.normalize("NFC", a.title.strip())
+    calendar = a.calendar.strip()
 
     # The helper builds the prompt and the event from exactly these fields.
-    dav = DAV({"do": "add", "calendar": a.calendar, "title": title, "all_day": all_day,
+    dav = DAV({"do": "add", "calendar": calendar, "title": title, "all_day": all_day,
                "start": f"{start:%Y%m%d}" if all_day else _utc(start),
                "end": f"{end:%Y%m%d}" if all_day else _utc(end),
                "location": a.location or "", "url": a.url or "", "notes": a.notes or ""})
     cals = dav.calendars()
-    target = next((c for c in cals if c.name.casefold() == a.calendar.casefold()), None)
-    if target is None:
-        sys.exit(f"no calendar {a.calendar!r}; there are: " + ", ".join(c.name for c in cals))
+    target = dav.calendar(calendar)
+    if not target.shared and any(c.shared for c in cals) and not a.own:
+        shared = ", ".join(_clean(c.name) for c in cals if c.shared)
+        sys.exit(f"{_clean(target.name)!r} is this Apple ID's own calendar, which you may not see; "
+                 f"shared with it: {shared}. Use --own to write there anyway.")
 
     near = [ev for c in cals for ev in dav.events(c, window[0] - dt.timedelta(hours=12),
                                                    window[1] + dt.timedelta(hours=12))]
-    dupes = [ev for ev in near if ev["summary"].strip().casefold() == title.casefold()]
+    dupes = [ev for ev in near if _same(ev["summary"].strip(), title)]
     if dupes and not a.force:
         for ev in dupes:
             print("already there:", _line(ev))
@@ -471,33 +552,40 @@ def cmd_add(a) -> None:
 
     uid, ev = dav.add(target)
     print("OK", _line(ev))
-    for key, label in (("location", "location"), ("url", "url"), ("notes", "notes")):
+    for key in ("location", "url", "notes"):
         if ev.get(key):
-            print(f"   {label}: " + ev[key].replace("\n", " / "))
+            print(f"   {key}: " + _clean(ev[key].replace("\n", " / ")))
 
 
 def cmd_delete(a) -> None:
     if not a.uid.startswith(UID_PREFIX):
         sys.exit(f"refusing: only events this tool wrote (uid {UID_PREFIX}...) can be deleted")
-    title = a.title.strip()
-    dav = DAV({"do": "delete", "uid": a.uid, "title": title})
-    hit = dav.find(a.uid)
+    title = unicodedata.normalize("NFC", a.title.strip())
+    calendar = a.calendar.strip()
+    when = _moment(a.start, TZ)
+    all_day = not isinstance(when, dt.datetime)
+    dav = DAV({"do": "delete", "uid": a.uid, "title": title, "calendar": calendar, "all_day": all_day,
+               "start": f"{when:%Y%m%d}" if all_day else _utc(when)})
+    hit = dav.find(dav.calendar(calendar), a.uid)
     if hit is None:
-        sys.exit(f"no event {a.uid} found")
+        sys.exit(f"no event {a.uid} in {calendar!r}")
     target, ev = hit
-    # The prompt showed the title; delete only if the event really carries it.
-    if ev["summary"].strip().casefold() != title.casefold():
-        sys.exit(f"the event is called {ev['summary']!r}, not {title!r}; nothing deleted")
+    # The prompt showed calendar, start and title; delete only if the event really matches.
+    if not _same(ev["summary"].strip(), title):
+        sys.exit(f"the event is called {_clean(ev['summary'])!r}, not {title!r}; nothing deleted")
+    starts = ev["start"] if all_day else (ev["start"].astimezone(UTC) if isinstance(ev["start"], dt.datetime) else None)
+    if starts != (when if all_day else when.astimezone(UTC)):
+        sys.exit(f"the event starts {_line(ev)}, not at {a.start}; nothing deleted")
     dav.remove(target)
     print("deleted:", _line(ev))
 
 
 def main() -> None:
+    global TZ
     p = argparse.ArgumentParser(description="An iCloud calendar over CalDAV, one Touch ID per step")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("status", help="no prompt: Touch ID, Secure Enclave and sealed key present?")
-    ps = sub.add_parser("seal", help="seal the Apple ID and app-specific password for this Mac")
-    ps.add_argument("--from-env", help="read APPLE_ID / APPLE_APP_PASSWORD from this .env instead of asking")
+    sub.add_parser("status", help="no prompt: Touch ID, Secure Enclave, sealed key, Apple ID, time zone")
+    sub.add_parser("seal", help="seal an Apple ID and its app-specific password for this Mac")
     sub.add_parser("calendars", help="calendars the Apple ID sees and whether they are shared with it")
     pl = sub.add_parser("list", help="events in a date range (default: today + 13 days)")
     pl.add_argument("--from", dest="frm")
@@ -511,14 +599,19 @@ def main() -> None:
     pa.add_argument("--minutes", type=int, help="length if --end is missing (default 60)")
     pa.add_argument("--all-day", action="store_true")
     pa.add_argument("--location")
-    pa.add_argument("--url")
+    pa.add_argument("--url", help="http or https address")
     pa.add_argument("--notes")
-    pa.add_argument("--tz", help="time zone of the given times (default: this Mac's)")
+    pa.add_argument("--tz", help="time zone of the given times (default: this Mac's); the prompt shows Mac time")
     pa.add_argument("--force", action="store_true", help="write even if the same title is already there")
+    pa.add_argument("--own", action="store_true", help="write into the Apple ID's own calendar although others are shared")
     pd = sub.add_parser("delete", help="delete an event this tool wrote")
     pd.add_argument("uid")
-    pd.add_argument("--title", required=True, help="exact title; shown in the prompt and checked before deleting")
+    pd.add_argument("--title", required=True, help="the event's title; shown in the prompt and checked")
+    pd.add_argument("--calendar", required=True, help="the event's calendar; shown in the prompt and checked")
+    pd.add_argument("--start", required=True, help='the event\'s start, "2026-10-05 11:00" or 2026-10-05 for all day')
     a = p.parse_args()
+    if a.cmd not in ("status", "seal"):
+        TZ = _system_zone()
     {"status": cmd_status, "seal": cmd_seal, "calendars": cmd_calendars, "list": cmd_list,
      "add": cmd_add, "delete": cmd_delete}[a.cmd](a)
 
