@@ -2,10 +2,11 @@
 """Offline tests for calendar_gate.py and the request gate in the Touch ID helper.
 
 No Touch ID, no iCloud. Builds gate.swift twice into a temporary folder: once as in normal use,
-once with -D CALENDAR_GATE_SELFTEST (no Touch ID, key and prompt language from the environment,
-plain http to 127.0.0.1 and localhost allowed). A small fake CalDAV server stands in for iCloud.
-The tests drive calendar_gate.py and the helper directly. Nothing touches a sealed key, the
-installed helper or a real calendar.
+once with -D CALENDAR_GATE_SELFTEST (no Touch ID; key, prompt language and time zone from the
+environment; files in a temporary folder; plain http to 127.0.0.1 and localhost allowed). A small
+fake CalDAV server stands in for iCloud. The tests drive calendar_gate.py and the helper directly.
+The normal build only gets steps it must refuse before any prompt; nothing touches a sealed key,
+the installed helper or a real calendar.
 
   python3 test_calendar_gate.py
 """
@@ -20,17 +21,21 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import threading
 import types
+import unicodedata
 from pathlib import Path
 from xml.sax.saxutils import escape
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 USER, PASSWORD = "agent@example.test", "pw-for-tests"
 AUTH = "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()
+ZONE = "Europe/Berlin"
 FAILURES: list[str] = []
 
 
@@ -38,6 +43,11 @@ def check(ok: bool, what: str) -> None:
     print(("ok    " if ok else "FAIL  ") + what)
     if not ok:
         FAILURES.append(what)
+
+
+def ics(uid: str, *props: str) -> str:
+    return "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", f"UID:{uid}", *props,
+                        "END:VEVENT", "END:VCALENDAR", ""])
 
 
 # --- fake CalDAV server ---------------------------------------------------------------------
@@ -53,9 +63,8 @@ class State:
             "own": {"name": "Own", "shared": False, "comps": ["VEVENT"], "events": {}},
             "reminders": {"name": "Reminders", "shared": False, "comps": ["VTODO"], "events": {}},
         }
-        self.store("work", "seed-1.ics", "\r\n".join([
-            "BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", "UID:seed-1", "SUMMARY:Existing meeting",
-            "DTSTART:20261207T090000Z", "DTEND:20261207T100000Z", "END:VEVENT", "END:VCALENDAR", ""]))
+        self.store("work", "seed-1.ics", ics("seed-1", "SUMMARY:Existing meeting",
+                                             "DTSTART:20261207T090000Z", "DTEND:20261207T100000Z"))
 
     def store(self, cal: str, name: str, text: str) -> str:
         self.etag += 1
@@ -71,8 +80,10 @@ STATE = State()
 NS = 'xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/"'
 
 
-def multistatus(responses: list[str]) -> bytes:
-    return f'<?xml version="1.0" encoding="utf-8"?><d:multistatus {NS}>{"".join(responses)}</d:multistatus>'.encode()
+def multistatus(responses: list[str], doctype: bool = False) -> bytes:
+    head = '<!DOCTYPE d:multistatus [<!ENTITY x "y">]>' if doctype else ""
+    return (f'<?xml version="1.0" encoding="utf-8"?>{head}<d:multistatus {NS}>{"".join(responses)}'
+            "</d:multistatus>").encode()
 
 
 def response(href: str, props: str) -> str:
@@ -133,7 +144,8 @@ class Fake(http.server.BaseHTTPRequestHandler):
             rows += [response(f"/123/calendars/{key}/", cal_props(cal)) for key, cal in STATE.cals.items()]
             return self._send(207, multistatus(rows))
         if len(parts) == 3 and parts[:2] == ["123", "calendars"] and parts[2] in STATE.cals:
-            return self._send(207, multistatus([response(self.path, cal_props(STATE.cals[parts[2]]))]))
+            cal = STATE.cals[parts[2]]
+            return self._send(207, multistatus([response(self.path, cal_props(cal))], cal.get("doctype", False)))
         self._send(404)
 
     def do_REPORT(self) -> None:
@@ -200,12 +212,14 @@ def build(out: Path, *flags: str) -> Path:
     return out
 
 
-# --- running calendar_gate.py and the helper ------------------------------------------------
+# --- running calendar_gate.py and the helper -----------------------------------------------
 
 def load_tool(helper: Path, port: int) -> tuple[types.ModuleType, list]:
     spec = importlib.util.spec_from_file_location("calendar_gate_under_test", HERE / "calendar_gate.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    module.real_system_zone = module._system_zone
+    module._system_zone = lambda: ZoneInfo(ZONE)
     module.ROOT_URL = f"http://127.0.0.1:{port}/"
     module._helper = lambda: str(helper)
     started: list = []
@@ -223,7 +237,7 @@ def run(module, started: list, *argv: str) -> tuple[str, str]:
     """Runs one command; returns (stdout, exit message or "")."""
     out, message = io.StringIO(), ""
     sys.argv = ["calendar_gate.py", *argv]
-    with contextlib.redirect_stdout(out):
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
         try:
             module.main()
         except SystemExit as stop:
@@ -236,10 +250,11 @@ def run(module, started: list, *argv: str) -> tuple[str, str]:
     return out.getvalue(), message
 
 
-def session(helper: Path, step: dict, requests: list[dict], lang: str = "en") -> tuple[dict | None, list[dict], int]:
-    env = dict(os.environ, CALENDAR_GATE_SELFTEST_LANG=lang)
+def session(helper: Path, step: dict, requests: list[dict], lang: str = "en",
+            env: dict | None = None) -> tuple[dict | None, list[dict], int]:
     proc = subprocess.Popen([str(helper), "session", json.dumps(step)], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env=dict(os.environ, CALENDAR_GATE_SELFTEST_LANG=lang, **(env or {})))
     ready, answers = proc.stdout.readline(), []
     if ready:
         for req in requests:
@@ -262,22 +277,26 @@ def event_text(cal: str, uid: str) -> str:
     return STATE.cals[cal]["events"].get(uid + ".ics", (None, ""))[1]
 
 
+def uid_of(out: str) -> str:
+    return out.split("uid=")[-1].split()[0] if "uid=" in out else ""
+
+
 # --- tests ----------------------------------------------------------------------------------
 
 def main() -> None:
-    os.environ["CALENDAR_GATE_SELFTEST_PAYLOAD"] = json.dumps({"apple_id": USER, "password": PASSWORD})
-    os.environ["CALENDAR_GATE_SELFTEST_LANG"] = "en"
-    os.environ["TZ"] = "Europe/Berlin"
+    os.environ.update(CALENDAR_GATE_SELFTEST_PAYLOAD=json.dumps({"apple_id": USER, "password": PASSWORD}),
+                      CALENDAR_GATE_SELFTEST_LANG="en", CALENDAR_GATE_SELFTEST_ZONE=ZONE)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
     base = f"http://localhost:{port}/123/calendars"
+    year = "" if dt.date.today().year == 2026 else " 2026"
 
     with tempfile.TemporaryDirectory() as tmp:
         normal = build(Path(tmp) / "normal" / "calendar-gate")
         helper = build(Path(tmp) / "test" / "calendar-gate", "-D", "CALENDAR_GATE_SELFTEST")
 
-        # The normal build: no way to print the key, no test doors.
+        # The normal build: no way to print the key, no test doors. It only gets refusable steps.
         usage = subprocess.run([str(normal), "open", "x"], capture_output=True)
         check(usage.returncode == 2 and usage.stdout == b"", "normal helper: unknown commands print nothing")
         strings = subprocess.run(["strings", str(normal)], capture_output=True, text=True).stdout
@@ -289,6 +308,23 @@ def main() -> None:
         check(bad.returncode == 6 and bad.stdout == b"", "normal helper: a bad step ends before any prompt")
 
         tool, started = load_tool(helper, port)
+
+        # The real zone lookups ignore TZ, on both sides.
+        system = re.search(r"zoneinfo[^/]*/(.+)$", os.readlink("/etc/localtime")).group(1)
+        os.environ["TZ"] = "America/Sao_Paulo"
+        check(str(tool.real_system_zone()) == system, "the script takes the zone from /etc/localtime, not TZ")
+        local = dt.datetime(2026, 12, 11, 9, tzinfo=dt.timezone.utc).astimezone(ZoneInfo(system))
+        no_override = dict(os.environ)
+        no_override.pop("CALENDAR_GATE_SELFTEST_ZONE")
+        proc = subprocess.run([str(helper), "session", json.dumps({"do": "calendars"})], input=b"",
+                              capture_output=True, env=no_override)
+        lst = subprocess.run([str(helper), "session", json.dumps({"do": "add", "calendar": "Private", "title": "Gate",
+                              "all_day": False, "start": "20261211T090000Z", "end": "20261211T100000Z"})],
+                             input=b"", capture_output=True, env=no_override)
+        prompt = json.loads(lst.stdout.splitlines()[0]).get("prompt", "") if lst.stdout else ""
+        check(proc.returncode == 0 and f"{local:%H:%M}-" in prompt,
+              f"the helper takes the zone from /etc/localtime, not TZ ({prompt[-30:]})")
+        del os.environ["TZ"]
 
         out, err = run(tool, started, "calendars")
         check(not err and "Private: shared with this Apple ID" in out and "Work: shared with this Apple ID" in out
@@ -303,7 +339,7 @@ def main() -> None:
                        "--minutes", "30", "--location", "Practice", "--url", "https://example.test/a?b=1",
                        "--notes", "Line 1\nLine 2")
         check(not err and f"OK Sat 2026-12-05 10:00-10:30  [Private]  {title}" in out, "add writes and reads back")
-        uid = out.split("uid=")[-1].split()[0] if "uid=" in out else ""
+        uid = uid_of(out)
         text = event_text("private", uid)
         check(uid.startswith("calendar-gate-") and "SUMMARY:Dentist\\, check-up\\; part 1" in text
               and "DTSTART:20261205T090000Z" in text and "DTEND:20261205T093000Z" in text
@@ -316,13 +352,17 @@ def main() -> None:
         writes = len(STATE.writes())
         out, err = run(tool, started, "add", title, "--calendar", "Private", "--start", "2026-12-05 11:00")
         check("nothing written" in err and len(STATE.writes()) == writes, "same title within 12 hours is refused")
+        out, err = run(tool, started, "add", "Café", "--calendar", "Private", "--start", "2026-12-06 10:00")
+        out, err = run(tool, started, "add", unicodedata.normalize("NFD", "café"), "--calendar", "Private",
+                       "--start", "2026-12-06 11:00")
+        check("nothing written" in err, "the same title in another Unicode form or case is a duplicate too")
 
         out, err = run(tool, started, "add", "New meeting", "--calendar", "Work", "--start", "2026-12-07 10:30")
         check(not err and "overlaps:" in out and "Existing meeting" in out, "overlaps are reported")
 
         out, err = run(tool, started, "add", "Holiday", "--calendar", "Work", "--start", "2026-12-28", "--all-day",
                        "--end", "2027-01-01")
-        holiday = out.split("uid=")[-1].split()[0] if "uid=" in out else ""
+        holiday = uid_of(out)
         text = event_text("work", holiday)
         check(not err and "DTSTART;VALUE=DATE:20261228" in text and "DTEND;VALUE=DATE:20270102" in text
               and "TRANSP:TRANSPARENT" in text, "all-day spans end the day after the last day")
@@ -330,15 +370,41 @@ def main() -> None:
         writes = len(STATE.writes())
         out, err = run(tool, started, "add", "Lost", "--calendar", "Nowhere", "--start", "2026-12-09 10:00")
         check("no calendar 'Nowhere'" in err and len(STATE.writes()) == writes, "an unknown calendar is refused")
+        out, err = run(tool, started, "add", "Hidden", "--calendar", "Own", "--start", "2026-12-09 10:00")
+        check("--own" in err and len(STATE.writes()) == writes, "an own calendar needs --own while others are shared")
+        out, err = run(tool, started, "add", "Hidden", "--calendar", "Own", "--start", "2026-12-09 10:00", "--own")
+        check(not err and "[Own]" in out, "with --own the event goes into the own calendar")
 
+        STATE.cals["private2"] = {"name": "PRIVATE", "shared": False, "comps": ["VEVENT"], "events": {}}
+        writes = len(STATE.writes())
+        out, err = run(tool, started, "add", "Twin", "--calendar", "Private", "--start", "2026-12-09 12:00")
+        check("calendars are called" in err and len(STATE.writes()) == writes, "two calendars of one name are refused")
+        gate = {"do": "add", "calendar": "Private", "title": "Twin", "start": "20261209T110000Z",
+                "end": "20261209T120000Z", "all_day": False}
+        _, answers, code = session(helper, gate, [{"op": "create", "calendar": f"{base}/private/"}])
+        check(code == 5 and len(STATE.writes()) == writes, "the helper refuses a calendar name that is not unique")
+        del STATE.cals["private2"]
+
+        STATE.store("work", "odd-1.ics", ics("odd-1", "SUMMARY:Evil\\nOK fake line", "DTSTART:20261215T090000Z",
+                                             "DTEND:20261215T100000Z"))
+        STATE.store("work", "odd-2.ics", ics("odd-2", "SUMMARY:Far away", "DTSTART;TZID=Nowhere/Land:20261216T090000",
+                                             "DTEND;TZID=Nowhere/Land:20261216T100000"))
+        STATE.store("work", "odd-3.ics", ics("odd-3", "SUMMARY:Broken", "DTSTART:garbage"))
         out, err = run(tool, started, "list", "--from", "2026-12-01", "--to", "2026-12-31")
         check(not err and title in out and "Holiday" in out and "Existing meeting" in out, "list shows the events")
+        check("\nOK fake line" not in out and "Evil\\u000aOK fake line" in out, "line breaks in server titles are shown as escapes")
+        check("Far away (unknown time zone" in out, "an unknown time zone is marked, not hidden")
+        check("Broken" not in out, "an event with unreadable dates is skipped without a crash")
 
         writes = len(STATE.writes())
-        out, err = run(tool, started, "delete", uid, "--title", "Wrong title")
+        out, err = run(tool, started, "delete", uid, "--title", "Wrong title", "--calendar", "Private",
+                       "--start", "2026-12-05 10:00")
         check("nothing deleted" in err and len(STATE.writes()) == writes, "delete with a wrong title is refused")
-
-        out, err = run(tool, started, "delete", uid, "--title", title.lower())
+        out, err = run(tool, started, "delete", uid, "--title", title, "--calendar", "Private",
+                       "--start", "2026-12-05 11:00")
+        check("nothing deleted" in err and len(STATE.writes()) == writes, "delete with a wrong start is refused")
+        out, err = run(tool, started, "delete", uid, "--title", title.lower(), "--calendar", "Private",
+                       "--start", "2026-12-05 10:00")
         dels = [h for m, p, h, _ in STATE.log if m == "DELETE"]
         check(not err and "deleted:" in out and not event_text("private", uid) and dels and dels[-1].get("If-Match"),
               "delete removes the event, guarded by its ETag")
@@ -348,16 +414,28 @@ def main() -> None:
                        "--url", "https://example.test/x\r\nATTENDEE:mailto:someone@example.test")
         check("refused before the prompt" in err and len(STATE.log) == before,
               "a line break in a field cannot smuggle in an invitation")
+        for name, argv, expected in [
+            ("--minutes 0", ["--minutes", "0"], "more than 0"),
+            ("an unknown --tz", ["--tz", "Europe/Berln"], "unknown time zone"),
+            ("--end 24:00", ["--end", "24:00"], "not a time of day"),
+            ("--end before --start", ["--end", "09:30"], "after midnight give the date"),
+        ]:
+            out, err = run(tool, started, "add", "Odd", "--calendar", "Private", "--start", "2026-12-10 10:00", *argv)
+            check(expected in err and len(STATE.log) == before, f"a clear message for {name}")
 
-        # The prompt, in the three languages it knows.
+        # The prompt, in the three languages it knows, always with the Apple ID.
         add = {"do": "add", "calendar": "Private", "title": "Gate", "start": "20261211T090000Z",
                "end": "20261211T100000Z", "all_day": False}
-        year = "" if dt.date.today().year == 2026 else " 2026"
-        for lang, expected in [("en", f"add an event to Private: Fri 11 Dec{year} 10:00-11:00, Gate"),
-                               ("de", f"einen Termin in Private einzutragen: Fr 11. Dez{year} 10:00-11:00, Gate"),
-                               ("nl", f"een afspraak in Private te zetten: vr 11 dec{year} 10:00-11:00, Gate")]:
+        for lang, expected in [
+            ("en", f"use {USER} to add an event to Private: Fri 11 Dec{year} 10:00-11:00, Gate"),
+            ("de", f"mit {USER} einen Termin in Private einzutragen: Fr 11. Dez{year} 10:00-11:00, Gate"),
+            ("nl", f"met {USER} een afspraak in Private te zetten: vr 11 dec{year} 10:00-11:00, Gate"),
+        ]:
             ready, _, _ = session(helper, add, [], lang)
             check(ready is not None and ready.get("prompt") == expected, f"the prompt shows the step ({lang})")
+        ready, _, _ = session(helper, dict(add, notes="x", url="https://a.test/"), [])
+        check(ready is not None and ready.get("prompt", "").endswith("Gate (+ notes, link)"),
+              "the prompt says when notes or a link come along")
 
         # The gate itself, driven directly as a hostile caller would.
         writes = len(STATE.writes())
@@ -365,6 +443,7 @@ def main() -> None:
             ("a plain PUT", {"method": "PUT", "url": f"{base}/private/x.ics", "body": "BEGIN:VCALENDAR"}),
             ("a plain DELETE", {"method": "DELETE", "url": f"{base}/work/seed-1.ics"}),
             ("a request to another host", {"method": "GET", "url": "http://example.com/"}),
+            ("a percent-encoded host", {"method": "GET", "url": f"http://local%68ost:{port}/123/calendars/"}),
             ("a delete in an add session", {"op": "delete", "url": f"{base}/work/seed-1.ics"}),
             ("an unknown request", {"op": "upload"}),
         ]:
@@ -375,24 +454,48 @@ def main() -> None:
         _, answers, code = session(helper, add, [{"op": "create", "calendar": f"{base}/work/"}])
         check(code == 5 and len(STATE.writes()) == writes, "refused: writing into another calendar than the prompt named")
 
+        STATE.cals["tricky"] = {"name": "Tricky", "shared": True, "comps": ["VEVENT"], "events": {}, "doctype": True}
+        _, answers, code = session(helper, dict(add, calendar="Tricky"), [{"op": "create", "calendar": f"{base}/tricky/"}])
+        check(code == 5 and len(STATE.writes()) == writes, "refused: a server answer with a DOCTYPE")
+        del STATE.cals["tricky"]
+
         _, answers, code = session(helper, add, [{"op": "create", "calendar": f"{base}/private/"},
                                                 {"op": "create", "calendar": f"{base}/private/"}])
         check(len(answers) == 2 and answers[0].get("status") == 201 and "error" in answers[1] and code == 5
               and len(STATE.writes()) == writes + 1, "one touch allows exactly one write")
         gate_uid = answers[0].get("uid", "")
 
-        delete = {"do": "delete", "uid": gate_uid, "title": "Gate"}
+        delete = {"do": "delete", "uid": gate_uid, "title": "Gate", "calendar": "Private",
+                  "start": "20261211T090000Z", "all_day": False}
+        ready, _, _ = session(helper, delete, [])
+        check(ready is not None and ready.get("prompt") == f"use {USER} to delete an event from Private: Fri 11 Dec{year} 10:00, Gate",
+              "the delete prompt names calendar, start and title")
         _, answers, code = session(helper, delete, [{"op": "create", "calendar": f"{base}/private/"}])
         check(code == 5, "refused: a new event in a delete session")
         other = "calendar-gate-" + "0" * 32
         _, answers, code = session(helper, delete, [{"op": "delete", "url": f"{base}/private/{other}.ics"}])
         check(code == 5 and event_text("private", gate_uid), "refused: deleting another event than the prompt named")
-        _, answers, code = session(helper, {"do": "delete", "uid": gate_uid, "title": "Other"},
+        _, answers, code = session(helper, dict(delete, title="Other"),
                                    [{"op": "delete", "url": f"{base}/private/{gate_uid}.ics"}])
         check(code == 5 and event_text("private", gate_uid), "refused: deleting under a title the event does not carry")
+        _, answers, code = session(helper, dict(delete, start="20261211T100000Z"),
+                                   [{"op": "delete", "url": f"{base}/private/{gate_uid}.ics"}])
+        check(code == 5 and event_text("private", gate_uid), "refused: deleting at a start the event does not have")
+        _, answers, code = session(helper, dict(delete, calendar="Work"),
+                                   [{"op": "delete", "url": f"{base}/private/{gate_uid}.ics"}])
+        check(code == 5 and event_text("private", gate_uid), "refused: deleting from another calendar than the prompt named")
         _, answers, code = session(helper, delete, [{"op": "delete", "url": f"{base}/private/{gate_uid}.ics"}])
         check(code == 0 and answers and answers[0].get("status") == 204 and not event_text("private", gate_uid),
               "the declared deletion goes through")
+
+        guest = "calendar-gate-" + "1" * 32
+        STATE.store("private", guest + ".ics", ics(guest, "SUMMARY:Lunch", "DTSTART:20261212T110000Z",
+                                                   "DTEND:20261212T120000Z", "ORGANIZER:mailto:a@example.test",
+                                                   "ATTENDEE:mailto:b@example.test"))
+        _, answers, code = session(helper, {"do": "delete", "uid": guest, "title": "Lunch", "calendar": "Private",
+                                            "start": "20261212T110000Z", "all_day": False},
+                                   [{"op": "delete", "url": f"{base}/private/{guest}.ics"}])
+        check(code == 5 and event_text("private", guest), "refused: deleting an event with attendees")
 
         before = len(STATE.log)
         _, answers, code = session(helper, {"do": "calendars"}, [{
@@ -404,12 +507,34 @@ def main() -> None:
 
         for name, step in [
             ("a direction mark in the title", dict(add, title="Gate‮")),
-            ("a delete without a tool uid", {"do": "delete", "uid": "seed-1", "title": "Existing meeting"}),
+            ("a zero-width space in the title", dict(add, title="Ga​te")),
+            ("a title that only looks empty", dict(add, title="ㅤㅤ")),
+            ("an invisible tag character", dict(add, title="Gate\U000e0041")),
+            ("a line separator in the notes", dict(add, notes="a b")),
+            ("five marks on one letter", dict(add, title="G" + "́" * 5 + "ate")),
+            ("a javascript link", dict(add, url="javascript:alert(1)")),
+            ("a title longer than 120 characters", dict(add, title="x" * 121)),
+            ("a delete without a tool uid", {"do": "delete", "uid": "seed-1", "title": "Existing meeting",
+                                              "calendar": "Work", "start": "20261207T090000Z"}),
+            ("a delete without a start", {"do": "delete", "uid": other, "title": "Gate", "calendar": "Private"}),
             ("an end before the start", dict(add, end="20261211T080000Z")),
             ("a loose date format", dict(add, start="2026-12-11T09:00:00Z")),
         ]:
             ready, _, code = session(helper, step, [])
             check(ready is None and code == 6, f"refused before the prompt: {name}")
+
+        # The script's own build signs with the hardened runtime, and a crashing helper is reported.
+        signed = Path(tmp) / "signed" / "calendar-gate"
+        with contextlib.redirect_stdout(io.StringIO()):
+            tool._build(signed)
+        flags = subprocess.run(["codesign", "-dv", str(signed)], capture_output=True, text=True).stderr
+        check("runtime" in flags, "the script's build uses the hardened runtime")
+        crash = Path(tmp) / "crash.sh"
+        crash.write_text("#!/bin/sh\nkill -9 $$\n")
+        crash.chmod(0o755)
+        tool._helper = lambda: str(crash)
+        out, err = run(tool, started, "calendars")
+        check("stopped (signal 9)" in err, "a helper that crashes is reported as such")
 
     server.shutdown()
     print(f"\n{len(FAILURES)} failed" if FAILURES else "\nall passed")
