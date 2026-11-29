@@ -1,21 +1,21 @@
 ---
-name: calendar-gate
-description: Read and write the user's iCloud calendar through calendar-gate, with one Touch ID confirmation per step. Use when the user wants an appointment, a call or a deadline in their calendar, or asks what is in it on a given day.
+name: touchendar
+description: Read and write the user's iCloud calendar through Touchendar, with one Touch ID confirmation per step. Use when the user wants an appointment, a call or a deadline in their calendar, or asks what is in it on a given day.
 ---
 
-# calendar-gate
+# Touchendar
 
-The calendar is read and written by `python3 CALENDAR_GATE/calendar_gate.py`. Every command except `status` opens one session in the Touch ID helper: the user sees a prompt that names the Apple ID and the step, and the helper performs only that step. The password never reaches you.
+The calendar is read and written by `python3 TOUCHENDAR/touchendar.py`. Every command except `status` opens one session in the Touch ID helper: the user sees a prompt that names the Apple ID and the step, and the helper performs only that step. The password never reaches you.
 
 ## Commands
 
 ```bash
-python3 CALENDAR_GATE/calendar_gate.py status
-python3 CALENDAR_GATE/calendar_gate.py calendars
-python3 CALENDAR_GATE/calendar_gate.py list --from 2026-12-01 --to 2026-12-14
-python3 CALENDAR_GATE/calendar_gate.py add "Title" --calendar NAME --start "2026-12-05 10:00" --end 10:30 --location "..." --url "https://..." --notes "..."
-python3 CALENDAR_GATE/calendar_gate.py add "Title" --calendar NAME --start 2026-12-28 --all-day --end 2027-01-01
-python3 CALENDAR_GATE/calendar_gate.py delete calendar-gate-<hex> --title "Title" --calendar NAME --start "2026-12-05 10:00"
+python3 TOUCHENDAR/touchendar.py status
+python3 TOUCHENDAR/touchendar.py calendars
+python3 TOUCHENDAR/touchendar.py list --from 2026-12-01 --to 2026-12-14
+python3 TOUCHENDAR/touchendar.py add "Title" --calendar NAME --start "2026-12-05 10:00" --end 10:30 --location "..." --url "https://..." --notes "..."
+python3 TOUCHENDAR/touchendar.py add "Title" --calendar NAME --start 2026-12-28 --all-day --end 2027-01-01
+python3 TOUCHENDAR/touchendar.py delete touchendar-<hex> --title "Title" --calendar NAME --start "2026-12-05 10:00"
 ```
 
 `status` needs no touch and shows the Apple ID and the Mac's time zone. `list` without dates shows today plus 13 days. `add` without `--end` makes the event 60 minutes long (`--minutes` changes that); for all-day spans `--end` is the last day. Times are in the Mac's time zone unless the source says otherwise (then `--tz`); the prompt always shows the Mac's time.
@@ -34,5 +34,5 @@ python3 CALENDAR_GATE/calendar_gate.py delete calendar-gate-<hex> --title "Title
 ## Never
 
 - Never look for the password, ask the user for it or handle it. Never run `seal` for the user; they seal it themselves in Terminal.
-- Never run the helper (`~/Library/Caches/calendar-gate/calendar-gate`) directly, never build it yourself, never edit `gate.swift`, never send CalDAV requests yourself and never write code that loads the Secure Enclave key. Each of these goes around the user's consent.
+- Never run the helper (`~/Library/Caches/touchendar/Touchendar`) directly, never build it yourself, never edit `helper.swift`, never send CalDAV requests yourself and never write code that loads the Secure Enclave key. Each of these goes around the user's consent.
 - Never try to add attendees or invitations. The tool does not support them on purpose.

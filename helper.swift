@@ -1,28 +1,28 @@
-// calendar-gate helper: a Touch ID gate between an AI agent and an iCloud calendar.
+// Touchendar helper: a Touch ID gate between an AI agent and an iCloud calendar.
 //
 // The CalDAV password (an Apple app-specific password) is sealed with a key in this Mac's Secure
 // Enclave. Only a Touch ID confirmation (or the login password) opens it, and only inside this
-// process. calendar_gate.py declares one step; this helper builds the Touch ID prompt from that
+// process. touchendar.py declares one step; this helper builds the Touch ID prompt from that
 // step and, after the touch, sends the CalDAV requests itself. Reading is open during a session.
 // The only write is the one the prompt named: one new event, built here from the declared fields
 // (add), or the deletion of one event this tool wrote, after its UID, title, start and calendar
 // are checked (delete). Any other request ends the session. Every prompt names the Apple ID, so a
 // swapped key shows up in the prompt.
 //
-// Files: ~/Library/Application Support/calendar-gate/enclave.key  opaque, usable only on this Mac
-//        ~/Library/Application Support/calendar-gate/sealed.json  Apple ID in clear, password in an
+// Files: ~/Library/Application Support/touchendar/enclave.key  opaque, usable only on this Mac
+//        ~/Library/Application Support/touchendar/sealed.json  Apple ID in clear, password in an
 //                                                                AES-GCM box (ECIES with the enclave key)
 //
-//   calendar-gate check            Touch ID, Secure Enclave, sealed key and its Apple ID (no prompt)
-//   calendar-gate seal             asks for Apple ID and password on the terminal and seals them
-//   calendar-gate session STEP     Touch ID prompt for STEP, then one JSON request per stdin line
+//   Touchendar check            Touch ID, Secure Enclave, sealed key and its Apple ID (no prompt)
+//   Touchendar seal             asks for Apple ID and password on the terminal and seals them
+//   Touchendar session STEP     Touch ID prompt for STEP, then one JSON request per stdin line
 //                                  and one JSON answer per stdout line
 //
 // STEP is JSON: {"do":"calendars"}, {"do":"list","from":"2026-10-01","to":"2026-10-14"},
 //   {"do":"add","calendar":"Private","title":"...","start":"20261005T090000Z","end":"20261005T093000Z",
 //   "all_day":false,"location":"...","url":"...","notes":"..."} (all day: "start":"20261005",
 //   "end":"20261006", end exclusive) or
-//   {"do":"delete","uid":"calendar-gate-<32 hex>","title":"...","calendar":"Private",
+//   {"do":"delete","uid":"touchendar-<32 hex>","title":"...","calendar":"Private",
 //   "start":"20261005T090000Z","all_day":false}.
 // Requests: {"method":"PROPFIND|REPORT|GET","url":...,"headers":{"Depth":...,"Content-Type":...},
 //   "body":...}, {"op":"create","calendar":<collection url>} (add, once) or
@@ -39,11 +39,11 @@
 // enclave key with its own code and show a prompt of its own. The gate protects against an agent
 // that uses the tool as offered, not against one that rewrites it.
 //
-// calendar_gate.py compiles this on demand into ~/Library/Caches/calendar-gate/ and signs it with
-// the hardened runtime. Built with -D CALENDAR_GATE_SELFTEST it skips Touch ID, takes the key from
-// CALENDAR_GATE_SELFTEST_PAYLOAD, the prompt language from CALENDAR_GATE_SELFTEST_LANG and the
-// time zone from CALENDAR_GATE_SELFTEST_ZONE, keeps its files in a temporary folder and also talks
-// to http://127.0.0.1 and http://localhost; only test_calendar_gate.py builds it that way.
+// touchendar.py compiles this on demand into ~/Library/Caches/touchendar/ and signs it with
+// the hardened runtime. Built with -D TOUCHENDAR_SELFTEST it skips Touch ID, takes the key from
+// TOUCHENDAR_SELFTEST_PAYLOAD, the prompt language from TOUCHENDAR_SELFTEST_LANG and the
+// time zone from TOUCHENDAR_SELFTEST_ZONE, keeps its files in a temporary folder and also talks
+// to http://127.0.0.1 and http://localhost; only test_touchendar.py builds it that way.
 
 import CryptoKit
 import Darwin
@@ -58,16 +58,16 @@ func realHome() -> URL {
     return FileManager.default.homeDirectoryForCurrentUser
 }
 
-#if CALENDAR_GATE_SELFTEST
-let dir = FileManager.default.temporaryDirectory.appendingPathComponent("calendar-gate-selftest", isDirectory: true)
+#if TOUCHENDAR_SELFTEST
+let dir = FileManager.default.temporaryDirectory.appendingPathComponent("touchendar-selftest", isDirectory: true)
 #else
-let dir = realHome().appendingPathComponent("Library/Application Support/calendar-gate", isDirectory: true)
+let dir = realHome().appendingPathComponent("Library/Application Support/touchendar", isDirectory: true)
 #endif
 let keyFile = dir.appendingPathComponent("enclave.key")
 let sealedFile = dir.appendingPathComponent("sealed.json")
-let info = Data("calendar-gate v1".utf8)
-let uidPrefix = "calendar-gate-"
-let usage = "usage: calendar-gate check | seal | session STEP-JSON"
+let info = Data("touchendar v1".utf8)
+let uidPrefix = "touchendar-"
+let usage = "usage: Touchendar check | seal | session STEP-JSON"
 
 final class Box<T>: @unchecked Sendable {
     var value: T
@@ -188,8 +188,8 @@ let wordsByLanguage: [String: Words] = [
 ]
 
 let language: String = {
-    #if CALENDAR_GATE_SELFTEST
-    if let forced = ProcessInfo.processInfo.environment["CALENDAR_GATE_SELFTEST_LANG"] { return forced }
+    #if TOUCHENDAR_SELFTEST
+    if let forced = ProcessInfo.processInfo.environment["TOUCHENDAR_SELFTEST_LANG"] { return forced }
     #endif
     let first = (Locale.preferredLanguages.first ?? "en").lowercased()
     return ["de", "nl"].first(where: { first.hasPrefix($0) }) ?? "en"
@@ -198,8 +198,8 @@ let words = wordsByLanguage[language] ?? wordsByLanguage["en"]!
 
 /// The Mac's own time zone from the /etc/localtime link (one level), never from TZ or TZFILE.
 func systemZone() -> TimeZone? {
-    #if CALENDAR_GATE_SELFTEST
-    if let forced = ProcessInfo.processInfo.environment["CALENDAR_GATE_SELFTEST_ZONE"] {
+    #if TOUCHENDAR_SELFTEST
+    if let forced = ProcessInfo.processInfo.environment["TOUCHENDAR_SELFTEST_ZONE"] {
         return TimeZone(identifier: forced)
     }
     #endif
@@ -435,7 +435,7 @@ func fold(_ line: String) -> String {
 
 func eventData(_ s: Step, uid: String) -> Data {
     let now = utcStamp.string(from: Date())
-    var lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//calendar-gate//EN", "CALSCALE:GREGORIAN",
+    var lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Touchendar//EN", "CALSCALE:GREGORIAN",
                  "BEGIN:VEVENT", "UID:\(uid)", "DTSTAMP:\(now)", "CREATED:\(now)"]
     if s.allDay {
         lines += ["DTSTART;VALUE=DATE:\(dayStamp.string(from: s.start))",
@@ -497,7 +497,7 @@ func allowed(_ url: URL) -> Bool {
     guard url.user == nil, url.password == nil, let host = url.host?.lowercased(),
           let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
           parts.percentEncodedHost?.lowercased() == host else { return false }
-    #if CALENDAR_GATE_SELFTEST
+    #if TOUCHENDAR_SELFTEST
     if url.scheme == "http" && (host == "127.0.0.1" || host == "localhost") { return true }
     #endif
     guard url.scheme == "https", url.port == nil || url.port == 443 else { return false }
@@ -506,7 +506,7 @@ func allowed(_ url: URL) -> Bool {
 }
 
 final class NoRedirects: NSObject, URLSessionTaskDelegate {
-    // calendar_gate.py follows redirects itself, so every hop passes allowed() again
+    // touchendar.py follows redirects itself, so every hop passes allowed() again
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
@@ -616,8 +616,8 @@ func onlyCalendarNamed(_ name: String, _ collection: URL, _ auth: String) -> Boo
 }
 
 func session(_ step: Step) -> Never {
-    #if CALENDAR_GATE_SELFTEST
-    guard let payload = ProcessInfo.processInfo.environment["CALENDAR_GATE_SELFTEST_PAYLOAD"],
+    #if TOUCHENDAR_SELFTEST
+    guard let payload = ProcessInfo.processInfo.environment["TOUCHENDAR_SELFTEST_PAYLOAD"],
           let test = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any],
           let account = test["apple_id"] as? String else { fail("no sealed key on this Mac", 4) }
     let reason = prompt(step, account: account)
@@ -635,7 +635,7 @@ func session(_ step: Step) -> Never {
     guard user == account else { fail("the sealed key belongs to another Apple ID than its label says", 2) }
     let auth = "Basic " + Data("\(user):\(password)".utf8).base64EncodedString()
     var ready: [String: Any] = ["ready": true, "account": account]
-    #if CALENDAR_GATE_SELFTEST
+    #if TOUCHENDAR_SELFTEST
     ready["prompt"] = reason
     #endif
     answer(ready)

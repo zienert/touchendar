@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
-"""calendar-gate: read and write an iCloud calendar over CalDAV, one Touch ID per step. Stdlib only.
+"""Touchendar: read and write an iCloud calendar over CalDAV, one Touch ID per step. Stdlib only.
 
 The app-specific password lives only sealed by this Mac's Secure Enclave and never leaves the
-helper (gate.swift). Every command except status and seal opens one session in the helper: the
+helper (helper.swift). Every command except status and seal opens one session in the helper: the
 helper builds the Touch ID prompt from the step this command declares, names the Apple ID in it,
 sends the CalDAV requests itself after the touch, and allows only the one write that the prompt
 named. This script never sees the password.
 
-  calendar_gate.py status             no prompt: Touch ID, Secure Enclave, sealed key, Apple ID, zone
-  calendar_gate.py seal               asks for Apple ID and app-specific password in the terminal
-  calendar_gate.py calendars
-  calendar_gate.py list [--from 2026-10-01] [--to 2026-10-31] [--calendar NAME]
-  calendar_gate.py add "Title" --calendar NAME --start "2026-10-05 11:00" [--end 11:30 | --minutes 30]
+  touchendar.py status             no prompt: Touch ID, Secure Enclave, sealed key, Apple ID, zone
+  touchendar.py seal               asks for Apple ID and app-specific password in the terminal
+  touchendar.py calendars
+  touchendar.py list [--from 2026-10-01] [--to 2026-10-31] [--calendar NAME]
+  touchendar.py add "Title" --calendar NAME --start "2026-10-05 11:00" [--end 11:30 | --minutes 30]
                        [--location TEXT] [--url URL] [--notes TEXT] [--tz Europe/Berlin] [--own]
-  calendar_gate.py add "Title" --calendar NAME --start 2026-10-05 --all-day [--end 2026-10-07]
-  calendar_gate.py delete calendar-gate-<hex> --title "title" --calendar NAME --start "2026-10-05 11:00"
+  touchendar.py add "Title" --calendar NAME --start 2026-10-05 --all-day [--end 2026-10-07]
+  touchendar.py delete touchendar-<hex> --title "title" --calendar NAME --start "2026-10-05 11:00"
 
 Times are in the Mac's own time zone (from /etc/localtime; the TZ variable does not count) unless
 --tz says otherwise. add refuses a second event with the same title within 12 hours (--force
 overrides), warns about overlaps and reads the event back from the server before it reports
-success. delete only touches events this tool wrote (UID prefix "calendar-gate-") and only if
+success. delete only touches events this tool wrote (UID prefix "touchendar-") and only if
 calendar, title and start match what the prompt showed.
 """
 
@@ -43,10 +43,10 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 HERE = Path(__file__).resolve().parent
-HELPER_SRC = HERE / "gate.swift"
-HELPER_BIN = Path.home() / "Library/Caches/calendar-gate/calendar-gate"
+HELPER_SRC = HERE / "helper.swift"
+HELPER_BIN = Path.home() / "Library/Caches/touchendar/Touchendar"
 ROOT_URL = "https://caldav.icloud.com/"
-UID_PREFIX = "calendar-gate-"
+UID_PREFIX = "touchendar-"
 NS = {"d": "DAV:", "c": "urn:ietf:params:xml:ns:caldav", "cs": "http://calendarserver.org/ns/"}
 XML_TYPE = 'application/xml; charset="utf-8"'
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -105,7 +105,7 @@ class DAV:
             if code < 0:
                 sys.exit(f"the Touch ID helper stopped (signal {-code}); nothing done")
             if code == 4:
-                sys.exit("no sealed key on this Mac yet; run: calendar_gate.py seal")
+                sys.exit("no sealed key on this Mac yet; run: touchendar.py seal")
             if code == 6:
                 sys.exit(detail or "refused before the Touch ID prompt")
             reason = {1: "not confirmed, nothing done", 3: "no answer within 120 seconds, nothing done"}
@@ -419,7 +419,7 @@ def _zone(name: str | None) -> ZoneInfo:
 # --- Touch ID helper ------------------------------------------------------------------------
 
 def _build(target: Path) -> None:
-    """Compiles gate.swift next to target, signs it with the hardened runtime (no code injection
+    """Compiles helper.swift next to target, signs it with the hardened runtime (no code injection
     into the running helper) and then moves it into place in one step."""
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.build-{os.getpid()}")
@@ -439,7 +439,7 @@ def _build(target: Path) -> None:
 
 
 def _helper() -> str:
-    """The Touch ID helper, compiled from gate.swift on first use and whenever the source changes.
+    """The Touch ID helper, compiled from helper.swift on first use and whenever the source changes.
     A lock keeps two runs from building at the same time."""
     digest = hashlib.sha256(HELPER_SRC.read_bytes()).hexdigest()
     stamp = HELPER_BIN.with_name(HELPER_BIN.name + ".sha256")
@@ -464,7 +464,7 @@ def cmd_seal(a) -> None:
     # A fresh build for sealing, so a helper swapped in the cache cannot read the password. The
     # helper asks for Apple ID and password on the terminal itself; this script never sees them.
     with tempfile.TemporaryDirectory() as tmp:
-        helper = Path(tmp) / "calendar-gate"
+        helper = Path(tmp) / "Touchendar"
         _build(helper)
         sys.exit(subprocess.run([str(helper), "seal"]).returncode)
 
