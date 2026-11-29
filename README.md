@@ -1,6 +1,6 @@
-# calendar-gate
+# Touchendar
 
-Lets an AI agent such as Claude Code read and write your iCloud calendar on your Mac. Every step needs your Touch ID, and the calendar password never reaches the agent.
+Lets an AI agent such as Claude Code read and write your iCloud calendar on your Mac. Every step needs your Touch ID (on a Mac without Touch ID, your login password), and the calendar password never reaches the agent.
 
 So far it runs on one Mac: macOS 27 with Touch ID.
 
@@ -8,18 +8,18 @@ So far it runs on one Mac: macOS 27 with Touch ID.
 
 Calendar tools for AI agents work with a stored password or with the Mac's calendar permission. Once that is set up, the agent can change your calendar whenever it wants, and so can every other program with the same access.
 
-calendar-gate gives the agent a command instead of the password. Each command shows a Touch ID prompt that says what will happen, and only that happens.
+Touchendar gives the agent a command instead of the password. Each command shows a Touch ID prompt that says what will happen, and only that happens.
 
 ## How it works
 
 ```
-agent --> calendar_gate.py --(declared step)--> calendar-gate helper --(Touch ID)--> Secure Enclave
+agent --> touchendar.py --(declared step)--> Touchendar helper --(Touch ID)--> Secure Enclave
                ^                                         |
                +-------- answers, never the password ----+--(CalDAV over https)--> iCloud
 ```
 
-1. `calendar_gate.py` declares one step, for example: add "Dentist" to the calendar "Private" on 5 December, 10:00 to 11:00.
-2. The helper builds the Touch ID prompt from that step and names the Apple ID it will use. macOS then shows a prompt like *calendar-gate is trying to use agent@example.com to add an event to Private: Sat 5 Dec 10:00-11:00, Dentist.*
+1. `touchendar.py` declares one step, for example: add "Dentist" to the calendar "Private" on 5 December, 10:00 to 11:00.
+2. The helper builds the Touch ID prompt from that step and names the Apple ID it will use. macOS then shows a prompt like *Touchendar is trying to use agent@example.com to add an event to Private: Sat 5 Dec 10:00-11:00, Dentist.*
 3. After your touch, the Secure Enclave opens the sealed password inside the helper. The helper sends the CalDAV requests to iCloud itself.
 4. During the session the script may read. The only write the helper allows is the one the prompt named: one new event in the named calendar, built by the helper from the declared fields. A deletion removes only the named event, and only if this tool wrote it, it has no attendees, and its calendar, start and title still match the prompt. Any other request ends the session.
 5. When the script ends, the session ends, and the next step needs the next touch.
@@ -36,13 +36,13 @@ agent --> calendar_gate.py --(declared step)--> calendar-gate helper --(Touch ID
 ## What it does not protect against
 
 - It does not limit reading. During a session the script can read every calendar the Apple ID sees, and the Calendar app keeps a local copy that any program running as you can read.
-- It cannot stop an agent that changes files on your Mac. Such an agent can edit `gate.swift` or swap the built helper, and then read the password when you seal it or after your next touch. It can also give its own program the name calendar-gate, so the name in the prompt proves nothing. The built helper runs with the hardened runtime, so no code can be injected into it while it runs; its files can still be changed by anything that runs as you.
+- It cannot stop an agent that changes files on your Mac. Such an agent can edit `helper.swift` or swap the built helper, and then read the password when you seal it or after your next touch. It can also give its own program the name Touchendar, so the name in the prompt proves nothing. The built helper runs with the hardened runtime, so no code can be injected into it while it runs; its files can still be changed by anything that runs as you.
 - Malware that runs as your user can do the same.
 - People who share a calendar with the agent's Apple ID see the changes the agent makes there, as with any other change.
 
 ## Requirements
 
-- A Mac with Touch ID
+- A Mac with Apple silicon or a T2 chip, because the key lives in its Secure Enclave. Touch ID makes each step one tap; a Mac without Touch ID asks for the login password instead.
 - Xcode or the Command Line Tools, because `xcrun swiftc` builds the helper on first use
 - Python 3.9 or later (standard library only)
 - An iCloud calendar
@@ -58,23 +58,23 @@ A separate Apple ID for the agent is the safest setup, because it sees only the 
 
    ```bash
    git status
-   python3 calendar_gate.py seal
+   python3 touchendar.py seal
    ```
 
 5. Check the setup. `status` needs no touch and shows the Apple ID and time zone; `calendars` needs one touch.
 
    ```bash
-   python3 calendar_gate.py status
-   python3 calendar_gate.py calendars
+   python3 touchendar.py status
+   python3 touchendar.py calendars
    ```
 
 ## Usage
 
 ```bash
-python3 calendar_gate.py list --from 2026-12-01 --to 2026-12-14
-python3 calendar_gate.py add "Dentist" --calendar Private --start "2026-12-05 10:00" --minutes 30
-python3 calendar_gate.py add "Holiday" --calendar Private --start 2026-12-28 --all-day --end 2027-01-01
-python3 calendar_gate.py delete calendar-gate-3f9c0b... --title "Dentist" --calendar Private --start "2026-12-05 10:00"
+python3 touchendar.py list --from 2026-12-01 --to 2026-12-14
+python3 touchendar.py add "Dentist" --calendar Private --start "2026-12-05 10:00" --minutes 30
+python3 touchendar.py add "Holiday" --calendar Private --start 2026-12-28 --all-day --end 2027-01-01
+python3 touchendar.py delete touchendar-3f9c0b... --title "Dentist" --calendar Private --start "2026-12-05 10:00"
 ```
 
 - `add` refuses a second event with the same title within 12 hours (`--force` writes anyway) and prints overlapping events. It reports `OK` only after it has read the event back from iCloud. While other calendars are shared with the Apple ID, its own calendars need `--own`, because you may not see them.
@@ -88,8 +88,8 @@ python3 calendar_gate.py delete calendar-gate-3f9c0b... --title "Dentist" --cale
 Copy the skill to the place where Claude Code looks for skills and fill in the path of your copy:
 
 ```bash
-mkdir -p ~/.claude/skills/calendar-gate
-sed "s|CALENDAR_GATE|$PWD|g" skill/SKILL.md > ~/.claude/skills/calendar-gate/SKILL.md
+mkdir -p ~/.claude/skills/touchendar
+sed "s|TOUCHENDAR|$PWD|g" skill/SKILL.md > ~/.claude/skills/touchendar/SKILL.md
 ```
 
 The skill tells Claude to announce every Touch ID prompt in the chat before it appears, so you can compare the two.
@@ -97,7 +97,7 @@ The skill tells Claude to announce every Touch ID prompt in the chat before it a
 ## Tests
 
 ```bash
-python3 test_calendar_gate.py
+python3 test_touchendar.py
 ```
 
 The tests need neither Touch ID nor iCloud. They build a test version of the helper (no Touch ID, plain http to localhost allowed) and run it against a small fake CalDAV server. They also build the normal helper, check that it contains none of these test paths, and give it only steps it must refuse before any prompt.

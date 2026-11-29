@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Offline tests for calendar_gate.py and the request gate in the Touch ID helper.
+"""Offline tests for touchendar.py and the request gate in the Touch ID helper.
 
-No Touch ID, no iCloud. Builds gate.swift twice into a temporary folder: once as in normal use,
-once with -D CALENDAR_GATE_SELFTEST (no Touch ID; key, prompt language and time zone from the
+No Touch ID, no iCloud. Builds helper.swift twice into a temporary folder: once as in normal use,
+once with -D TOUCHENDAR_SELFTEST (no Touch ID; key, prompt language and time zone from the
 environment; files in a temporary folder; plain http to 127.0.0.1 and localhost allowed). A small
-fake CalDAV server stands in for iCloud. The tests drive calendar_gate.py and the helper directly.
+fake CalDAV server stands in for iCloud. The tests drive touchendar.py and the helper directly.
 The normal build only gets steps it must refuse before any prompt; nothing touches a sealed key,
 the installed helper or a real calendar.
 
-  python3 test_calendar_gate.py
+  python3 test_touchendar.py
 """
 
 from __future__ import annotations
@@ -205,17 +205,17 @@ class Fake(http.server.BaseHTTPRequestHandler):
 
 def build(out: Path, *flags: str) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
-    done = subprocess.run(["xcrun", "swiftc", "-O", *flags, "-o", str(out), str(HERE / "gate.swift")],
+    done = subprocess.run(["xcrun", "swiftc", "-O", *flags, "-o", str(out), str(HERE / "helper.swift")],
                           capture_output=True, text=True)
     if done.returncode != 0:
         sys.exit("build failed: " + done.stderr[-2000:])
     return out
 
 
-# --- running calendar_gate.py and the helper -----------------------------------------------
+# --- running touchendar.py and the helper -----------------------------------------------
 
 def load_tool(helper: Path, port: int) -> tuple[types.ModuleType, list]:
-    spec = importlib.util.spec_from_file_location("calendar_gate_under_test", HERE / "calendar_gate.py")
+    spec = importlib.util.spec_from_file_location("touchendar_under_test", HERE / "touchendar.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module.real_system_zone = module._system_zone
@@ -236,7 +236,7 @@ def load_tool(helper: Path, port: int) -> tuple[types.ModuleType, list]:
 def run(module, started: list, *argv: str) -> tuple[str, str]:
     """Runs one command; returns (stdout, exit message or "")."""
     out, message = io.StringIO(), ""
-    sys.argv = ["calendar_gate.py", *argv]
+    sys.argv = ["touchendar.py", *argv]
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
         try:
             module.main()
@@ -254,7 +254,7 @@ def session(helper: Path, step: dict, requests: list[dict], lang: str = "en",
             env: dict | None = None) -> tuple[dict | None, list[dict], int]:
     proc = subprocess.Popen([str(helper), "session", json.dumps(step)], stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            env=dict(os.environ, CALENDAR_GATE_SELFTEST_LANG=lang, **(env or {})))
+                            env=dict(os.environ, TOUCHENDAR_SELFTEST_LANG=lang, **(env or {})))
     ready, answers = proc.stdout.readline(), []
     if ready:
         for req in requests:
@@ -284,8 +284,8 @@ def uid_of(out: str) -> str:
 # --- tests ----------------------------------------------------------------------------------
 
 def main() -> None:
-    os.environ.update(CALENDAR_GATE_SELFTEST_PAYLOAD=json.dumps({"apple_id": USER, "password": PASSWORD}),
-                      CALENDAR_GATE_SELFTEST_LANG="en", CALENDAR_GATE_SELFTEST_ZONE=ZONE)
+    os.environ.update(TOUCHENDAR_SELFTEST_PAYLOAD=json.dumps({"apple_id": USER, "password": PASSWORD}),
+                      TOUCHENDAR_SELFTEST_LANG="en", TOUCHENDAR_SELFTEST_ZONE=ZONE)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
@@ -293,14 +293,14 @@ def main() -> None:
     year = "" if dt.date.today().year == 2026 else " 2026"
 
     with tempfile.TemporaryDirectory() as tmp:
-        normal = build(Path(tmp) / "normal" / "calendar-gate")
-        helper = build(Path(tmp) / "test" / "calendar-gate", "-D", "CALENDAR_GATE_SELFTEST")
+        normal = build(Path(tmp) / "normal" / "Touchendar")
+        helper = build(Path(tmp) / "test" / "Touchendar", "-D", "TOUCHENDAR_SELFTEST")
 
         # The normal build: no way to print the key, no test doors. It only gets refusable steps.
         usage = subprocess.run([str(normal), "open", "x"], capture_output=True)
         check(usage.returncode == 2 and usage.stdout == b"", "normal helper: unknown commands print nothing")
         strings = subprocess.run(["strings", str(normal)], capture_output=True, text=True).stdout
-        check("CALENDAR_GATE_SELFTEST" not in strings and "127.0.0.1" not in strings,
+        check("TOUCHENDAR_SELFTEST" not in strings and "127.0.0.1" not in strings,
               "normal helper: no test key source and no local hosts compiled in")
         bad = subprocess.run([str(normal), "session", json.dumps({"do": "add", "calendar": "Private", "title": "x",
                               "start": "20261205T090000Z", "end": "20261205T100000Z", "url": "https://a.test/\nX"})],
@@ -315,7 +315,7 @@ def main() -> None:
         check(str(tool.real_system_zone()) == system, "the script takes the zone from /etc/localtime, not TZ")
         local = dt.datetime(2026, 12, 11, 9, tzinfo=dt.timezone.utc).astimezone(ZoneInfo(system))
         no_override = dict(os.environ)
-        no_override.pop("CALENDAR_GATE_SELFTEST_ZONE")
+        no_override.pop("TOUCHENDAR_SELFTEST_ZONE")
         proc = subprocess.run([str(helper), "session", json.dumps({"do": "calendars"})], input=b"",
                               capture_output=True, env=no_override)
         lst = subprocess.run([str(helper), "session", json.dumps({"do": "add", "calendar": "Private", "title": "Gate",
@@ -341,7 +341,7 @@ def main() -> None:
         check(not err and f"OK Sat 2026-12-05 10:00-10:30  [Private]  {title}" in out, "add writes and reads back")
         uid = uid_of(out)
         text = event_text("private", uid)
-        check(uid.startswith("calendar-gate-") and "SUMMARY:Dentist\\, check-up\\; part 1" in text
+        check(uid.startswith("touchendar-") and "SUMMARY:Dentist\\, check-up\\; part 1" in text
               and "DTSTART:20261205T090000Z" in text and "DTEND:20261205T093000Z" in text
               and "DESCRIPTION:Line 1\\nLine 2" in text and "URL:https://example.test/a?b=1" in text,
               "the helper builds the event from the declared fields")
@@ -472,7 +472,7 @@ def main() -> None:
               "the delete prompt names calendar, start and title")
         _, answers, code = session(helper, delete, [{"op": "create", "calendar": f"{base}/private/"}])
         check(code == 5, "refused: a new event in a delete session")
-        other = "calendar-gate-" + "0" * 32
+        other = "touchendar-" + "0" * 32
         _, answers, code = session(helper, delete, [{"op": "delete", "url": f"{base}/private/{other}.ics"}])
         check(code == 5 and event_text("private", gate_uid), "refused: deleting another event than the prompt named")
         _, answers, code = session(helper, dict(delete, title="Other"),
@@ -488,7 +488,7 @@ def main() -> None:
         check(code == 0 and answers and answers[0].get("status") == 204 and not event_text("private", gate_uid),
               "the declared deletion goes through")
 
-        guest = "calendar-gate-" + "1" * 32
+        guest = "touchendar-" + "1" * 32
         STATE.store("private", guest + ".ics", ics(guest, "SUMMARY:Lunch", "DTSTART:20261212T110000Z",
                                                    "DTEND:20261212T120000Z", "ORGANIZER:mailto:a@example.test",
                                                    "ATTENDEE:mailto:b@example.test"))
@@ -524,7 +524,7 @@ def main() -> None:
             check(ready is None and code == 6, f"refused before the prompt: {name}")
 
         # The script's own build signs with the hardened runtime, and a crashing helper is reported.
-        signed = Path(tmp) / "signed" / "calendar-gate"
+        signed = Path(tmp) / "signed" / "Touchendar"
         with contextlib.redirect_stdout(io.StringIO()):
             tool._build(signed)
         flags = subprocess.run(["codesign", "-dv", str(signed)], capture_output=True, text=True).stderr
